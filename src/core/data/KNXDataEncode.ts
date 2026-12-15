@@ -1224,21 +1224,13 @@ export class KnxDataEncoder extends KNXData {
     if (D1 < 0 || D1 > 9) throw new Error("D1 must be between 0 and 9");
     if (index < 0 || index > 15) throw new Error("Index must be between 0 and 15");
 
-    const partDigits =
-      ((D6 & 0x0f) << 28) |
-      ((D5 & 0x0f) << 24) |
-      ((D4 & 0x0f) << 20) |
-      ((D3 & 0x0f) << 16) |
-      ((D2 & 0x0f) << 12) |
-      ((D1 & 0x0f) << 8);
-
-    const statusNibble = ((E & 1) << 3) | ((P & 1) << 2) | ((D & 1) << 1) | (C & 1);
-    const partStatusIndex = ((statusNibble & 0x0f) << 4) | (index & 0x0f);
-    const encoded = partDigits | partStatusIndex;
-
-    const buffer = Buffer.alloc(4);
-    buffer.writeUInt32BE(encoded, 0);
-    return buffer;
+    // Octeto a octeto: un desplazamiento de 28 bits daría un número negativo con D6 = 8 o 9
+    return Buffer.from([
+      (D6 << 4) | D5,
+      (D4 << 4) | D3,
+      (D2 << 4) | D1,
+      ((E & 1) << 7) | ((P & 1) << 6) | ((D & 1) << 5) | ((C & 1) << 4) | index,
+    ]);
   }
 
   /**
@@ -1558,7 +1550,7 @@ export class KnxDataEncoder extends KNXData {
     if (SF < 0 || SF > 3) throw new Error("SF must be between 0 and 3");
     if (SD < 0 || SD > 3) throw new Error("SD must be between 0 and 3");
     if (SP < 0 || SP > 3) throw new Error("SP must be between 0 and 3");
-    if (LDTR < 0 || LDTR > 0xffff) throw new Error("LDTR must be between 0 and 65535");
+    if (LDTR < 0 || LDTR > 510) throw new Error("LDTR must be between 0 and 510");
     if (LPDTR < 0 || LPDTR > 255) throw new Error("LPDTR must be between 0 and 255");
 
     let encoded = 0;

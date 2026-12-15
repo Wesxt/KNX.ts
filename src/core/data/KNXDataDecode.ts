@@ -143,6 +143,7 @@ export class KnxDataDecode extends KNXData {
       case 14:
         return this.asDpt14(buffer);
         break;
+      case 15:
       case 15000:
         return this.asDpt15000(buffer);
         break;
@@ -244,7 +245,7 @@ export class KnxDataDecode extends KNXData {
     return [
       1, 2, 3007, 3008, 4001, 4002, 5, 5001, 5002, 6, 6001, 6010, 6020, 7, 7001, 7002, 7003, 7004, 7005, 7006, 7007,
       7011, 7012, 7013, 8, 9, 10001, 11001, 12001, 12002, 13, 13001, 13002, 13010, 13011, 13012, 13013, 13014, 13015,
-      13016, 13100, 14, 15000, 16, 16002, 20, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20011, 20012,
+      13016, 13100, 14, 15, 15000, 16, 16002, 20, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20011, 20012,
       20013, 20014, 20017, 20020, 20021, 20022, 27001, 28001, 29, 29010, 29011, 29012, 232600, 238600, 245600, 250600,
       251600,
     ] as const;
@@ -886,24 +887,17 @@ export class KnxDataDecode extends KNXData {
     if (buffer.length < 4) {
       throw new Error("Not enough data for DPT 15.000 (Access Data).");
     }
-    const d6 = buffer.readUInt8(0); // Octeto 4
-    const d5 = (buffer.readUInt8(1) & 0b11110000) >> 4;
-    const d4 = buffer.readUInt8(1) & 0b00001111;
-    const d3 = (buffer.readUInt8(2) & 0b11110000) >> 4;
-    const d2 = buffer.readUInt8(2) & 0b00001111;
-    const d1 = (buffer.readUInt8(3) & 0b11110000) >> 4;
-    const e = (buffer.readUInt8(3) & 0b00001000) !== 0;
-    const p = (buffer.readUInt8(3) & 0b00000100) !== 0;
-    const d = (buffer.readUInt8(3) & 0b00000010) !== 0;
-    const c = (buffer.readUInt8(3) & 0b00000001) !== 0;
-    const index = buffer.readUInt8(3) & 0b00001111;
+    // Octetos 4 a 2 (MSB primero): dos dígitos BCD por octeto, de D6 a D1
+    const digits = [0, 1, 2].flatMap((i) => [buffer.readUInt8(i) >> 4, buffer.readUInt8(i) & 0x0f]);
+    // Octeto 1 (LSB): E, P, D, C en los 4 bits altos e índice en los 4 bajos
+    const status = buffer.readUInt8(3);
     return {
-      accessCode: `${d6}${d5}${d4}${d3}${d2}${d1}`,
-      error: e,
-      permission: p,
-      readDirection: d,
-      encryption: c,
-      index: index,
+      accessCode: digits.join(""),
+      error: (status & 0x80) !== 0,
+      permission: (status & 0x40) !== 0,
+      readDirection: (status & 0x20) !== 0,
+      encryption: (status & 0x10) !== 0,
+      index: status & 0x0f,
     };
   }
   /**
@@ -1171,20 +1165,25 @@ export class KnxDataDecode extends KNXData {
       bf: bf === 1,
     };
   }
+  /**
+   * DPT 245.600: DPT_Converter_Test_Result
+   * Formato N4N4N4r4N2N2N2r2U16U8 (6 octetos, MSB primero).
+   */
   static asDpt245600(buffer: Buffer) {
-    // Decodificar los valores de cada campo
-    const LPDTR = buffer.readUInt8(0); // 8 bits LPDTR (último resultado PDT)
-    // Los 8 bits siguientes contienen los campos SF, SD, SP, y LDTR
-    const byte1 = buffer.readUInt8(1);
-    const SF = (byte1 >> 0) & 0x03; // Los 2 primeros bits para SF
-    const SD = (byte1 >> 2) & 0x03; // Los siguientes 2 bits para SD
-    const SP = (byte1 >> 4) & 0x03; // Los siguientes 2 bits para SP
-    const LDTR = (byte1 >> 6) & 0x3f; // Los 6 bits restantes para LDTR
-    // Los 12 bits siguientes contienen los campos LTRF, LTRD y LTRP
-    const byte2 = buffer.readUInt8(2);
-    const LTRF = (byte2 >> 12) & 0x0f; // Primeros 4 bits para LTRF
-    const LTRD = (byte2 >> 8) & 0x0f; // Siguientes 4 bits para LTRD
-    const LTRP = (byte2 >> 4) & 0x0f; // Últimos 4 bits para LTRP
+    // Octeto 6 (MSB): LTRF y LTRD
+    const LTRF = buffer.readUInt8(0) >> 4;
+    const LTRD = buffer.readUInt8(0) & 0x0f;
+    // Octeto 5: LTRP y 4 bits reservados
+    const LTRP = buffer.readUInt8(1) >> 4;
+    // Octeto 4: SF, SD, SP y 2 bits reservados
+    const methods = buffer.readUInt8(2);
+    const SF = (methods >> 6) & 0x03;
+    const SD = (methods >> 4) & 0x03;
+    const SP = (methods >> 2) & 0x03;
+    // Octetos 3 y 2: LDTR en minutos (510 = 510 minutos o más)
+    const LDTR = buffer.readUInt16BE(3);
+    // Octeto 1 (LSB): LPDTR (0 = descarga profunda, 254 = carga completa, 255 = desconocido)
+    const LPDTR = buffer.readUInt8(5);
     return {
       LTRF: LTRF, // Resultado de la última prueba de función
       LTRD: LTRD, // Resultado de la última prueba de duración
@@ -1196,17 +1195,20 @@ export class KnxDataDecode extends KNXData {
       LPDTR: LPDTR, // Nivel de carga restante después de la última prueba PDT
     };
   }
+  /**
+   * DPT 250.600: DPT_Brightness_Colour_Temperature_Control
+   * Formato r4B1U3r4B1U3B8 (3 octetos, MSB primero).
+   */
   static asDpt250600(buffer: Buffer) {
-    // Decodificar el tercer octeto (last byte) para obtener los campos
-    const byte3 = buffer.readUInt8(2);
-    // r4B1U3r4B1U3B8
+    // Octeto 3 (MSB): temperatura de color
+    const byte3 = buffer.readUInt8(0);
     const r4_1 = (byte3 >> 7) & 0x01; // r (bit 7)
     const r4_2 = (byte3 >> 6) & 0x01; // r (bit 6)
     const r4_3 = (byte3 >> 5) & 0x01; // r (bit 5)
     const r4_4 = (byte3 >> 4) & 0x01; // r (bit 4)
     const C = (byte3 >> 3) & 0x01; // C: Colour Temperature (bit 3)
     const StepCodeColourTemp = (byte3 >> 0) & 0x07; // Step Code Colour Temperature (bits 2-0)
-    // Decodificar el segundo octeto
+    // Octeto 2: brillo
     const byte2 = buffer.readUInt8(1);
     const r4_5 = (byte2 >> 7) & 0x01; // r (bit 7)
     const r4_6 = (byte2 >> 6) & 0x01; // r (bit 6)
@@ -1214,8 +1216,8 @@ export class KnxDataDecode extends KNXData {
     const r4_8 = (byte2 >> 4) & 0x01; // r (bit 4)
     const B = (byte2 >> 3) & 0x01; // Brightness (bit 3)
     const StepCodeBrightness = (byte2 >> 0) & 0x07; // Step Code Brightness (bits 2-0)
-    // Decodificar el primer octeto
-    const byte1 = buffer.readUInt8(0);
+    // Octeto 1 (LSB): máscaras de validez
+    const byte1 = buffer.readUInt8(2);
     // Los 6 bits más altos deben ser 0 (reservado)
     const reserved = (byte1 >> 2) & 0x3f; // Bits 7-2
     const validityColourTemp = (byte1 >> 1) & 0x01; // Validez de los campos CCT (bit 1)
