@@ -12,7 +12,7 @@
       "ESNext"
     ],
     "declaration": true,
-    "incremental": true,
+    "incremental": false,
     "isolatedModules": true,
     "types": [
       "node",
