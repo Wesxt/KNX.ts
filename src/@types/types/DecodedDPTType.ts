@@ -35,11 +35,26 @@ export type DecodedDPT245600 = ReturnType<decode["asDpt245600"]>;
 export type DecodedDPT250600 = ReturnType<decode["asDpt250600"]>;
 export type DecodedDPT251600 = ReturnType<decode["asDpt251600"]>;
 
+/** Método propio de un DPT en el decodificador: 201001 y "20.1001" -> "asDpt201001" */
+type DecodeMethod<T> = T extends `${infer Main}.${infer Sub}`
+  ? `asDpt${Main}${Sub}`
+  : T extends number | string
+  ? `asDpt${T}`
+  : null;
+
 export type DecodedDPTType<T extends number | string> = T extends
   | 1
   | "1"
   | `1.${number}`
   ? DecodedDPT1
+  // decodeThis da los 29.xxx en bigint (asDpt29BigInt), aunque asDpt29 y sus subtipos devuelvan number
+  : T extends 29 | "29" | 29010 | "29.010" | 29011 | "29.011" | 29012 | "29.012" | `29.${number}`
+  ? bigint
+  // Si el DPT tiene método propio, el resultado es el de ese método. El resto de casos son los que no lo tienen
+  : DecodeMethod<T> extends infer Method extends keyof decode
+  ? decode[Method] extends (buffer: Buffer) => infer Data
+  ? Data
+  : never
   : T extends 2 | "2" | `2.${number}`
   ? DecodedDPT2
   : T extends 3007 | "3.007"
@@ -202,17 +217,6 @@ export type DecodedDPTType<T extends number | string> = T extends
   | "28"
   | `28.${number}`
   ? string
-  : T extends
-  | 29010
-  | "29.010"
-  | 29011
-  | "29.011"
-  | 29012
-  | "29.012"
-  | 29
-  | "29"
-  | `29.${number}`
-  ? number
   : T extends
   | 232600
   | "232.600"

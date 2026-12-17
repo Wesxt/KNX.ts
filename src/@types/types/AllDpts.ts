@@ -31,9 +31,30 @@ import {
   DPT29,
 } from "../interfaces/DPTs";
 
+type Encoder = typeof KnxDataEncoder;
+
+/** Método propio de un DPT en el codificador: 201001 y "20.1001" -> "encodeDpt201001" */
+type EncodeMethod<Dpt> =
+  Dpt extends `${infer Main}.${infer Sub}` ? `encodeDpt${Main}${Sub}` :
+  Dpt extends number | string ? `encodeDpt${Dpt}` :
+  null;
+
+/** Datos de cualquier DPT: la unión de lo que aceptan todos los métodos encodeDpt… */
+type AnyDptData = {
+  [Method in keyof Encoder]: Method extends `encodeDpt${string}`
+    ? Encoder[Method] extends (data: infer Data) => Buffer ? Data : never
+    : never;
+}[keyof Encoder];
+
 // #region Type dinamic of all DPTs
 export type AllDpts<Dpt extends (typeof KnxDataEncoder.dptEnum)[number] | string | null> =
+  // Un DPT que solo se conoce al ejecutar (un string cualquiera) admite los datos de cualquier DPT: el codificador
+  // los valida entonces. Si además puede ser null, también datos ya codificados
+  string extends Dpt ? AnyDptData | (null extends Dpt ? Buffer : never) :
   Dpt extends 1 | "1" | `1.${number}` ? DPT1 :
+  // Si el DPT tiene método propio, sus datos son los de ese método. El resto de casos son los que no lo tienen
+  EncodeMethod<Dpt> extends infer Method extends keyof Encoder ?
+    Encoder[Method] extends (data: infer Data) => Buffer ? Data : never :
   Dpt extends 2 | "2" | `2.${number}` ? DPT2 :
   Dpt extends 3007 | "3.007" | 3008 | "3.008" ? DPT3 :
   Dpt extends 4001 | "4.001" | 4 | "4" | `4.${number}` ? DPT4 :

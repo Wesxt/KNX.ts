@@ -1072,12 +1072,24 @@ server.on("1/1/1", (cemi) => {
 
 Todos los métodos de `KnxDataDecode` incluyen JSDocs en inglés y lanzan errores descriptivos si el tamaño del buffer es insuficiente o el formato es inválido.
 
+> [!WARNING]
+> **`decodeThis` decodifica los DPT 29.xxx (valores con signo de 8 octetos) como `bigint`.** Un `number` no puede guardar exactamente todos los valores de 64 bits: por encima de `Number.MAX_SAFE_INTEGER` (2^53 - 1) pierde precisión. Ten en cuenta que `JSON.stringify` lanza un error con un `bigint`, así que conviértelo antes de serializar (por ejemplo con `String(valor)`, o `Number(valor)` si la pérdida de precisión es aceptable).
+>
+> - `decodeThis(29, ...)`, `decodeThis("29.010", ...)`, etc. devuelven un `bigint`.
+> - `asDpt29BigInt`, `asDpt29010BigInt`, `asDpt29011BigInt` y `asDpt29012BigInt` devuelven un `bigint`.
+> - `asDpt29`, `asDpt29010`, `asDpt29011` y `asDpt29012` siguen devolviendo un `number`, como en versiones anteriores, y pierden precisión por encima de 2^53 - 1.
+
+```typescript
+const energia = KnxDataDecode.decodeThis("29.010", cemi.TPDU.apdu.data); // bigint, ej. 9007199254740993n
+const energiaNumber = KnxDataDecode.asDpt29010(cemi.TPDU.apdu.data); // number, ej. 9007199254740992
+```
+
 ### Codificación de Datos para el Envío
 
 Usa `KnxDataEncoder` con el método `encodeThis` para validar y preparar buffers para telegramas KNX. Existen también métodos específicos `encodeDpt...`, pero `encodeThis` proporciona inferencia estricta en TypeScript y delegación automática:
 
-- **DPTs de valor único** (ej., DPT 1, 5, 5.001, 5.002, 6, 7, 8, 9, 12, 13, 14, 20, 28.001, 29): Aceptan **tanto el valor primitivo directo** como el objeto envolvente `{ value: ... }`.
-- **DPTs multifunción complejos** (ej., DPT 2, 3, 10.001, 11.001, 15, 27.001, 238.600, 245.600, 250.600, 251.600): Aceptan objetos estructurados tipados con sus campos requeridos correspondientes.
+- **DPTs de valor único** (ej., DPT 1, 5, 5.001, 5.003, 6, 7, 8.010, 9, 12.100, 13, 14, 17.001, 20.102, 23.001, 28.001, 29): Aceptan **tanto el valor primitivo directo** como el objeto envolvente `{ value: ... }`.
+- **DPTs multifunción complejos** (ej., DPT 2, 3, 10.001, 11.001, 15, 19.001, 21.xxx, 201.100, 213.100, 238.600, 245.600, 250.600, 251.600, 273.001): Aceptan objetos estructurados tipados con sus campos requeridos correspondientes.
 
 ```typescript
 import { KnxDataEncoder } from "knx.ts";
@@ -1130,6 +1142,47 @@ const bufRgbw = KnxDataEncoder.encodeThis(251600, {
 });
 ```
 
+### Cobertura de la Norma KNX
+
+Ambas clases implementan todos los tipos de datos de la norma KNX *Datapoint Types* (03.07.02, v02.02.01), salvo los que la norma marca como legacy (Anexo B, DALI). Los subtipos sin tratamiento propio (por ejemplo 1.xxx, 9.xxx y 14.xxx) usan su tipo principal. Los subtipos de cuatro cifras tienen número propio: `"20.1001"` es `201001` y `"265.1200"` es `2651200`.
+
+Los tipos nuevos siguen estas reglas:
+
+- **Enumeraciones** (20.xxx, 23.xxx, 31.101 y los campos de modo de 201.xxx, 206.xxx, 211.100, 219.001, 223.100, 244.600, 248.600, 271.1200…): se decodifican al texto de la norma y se codifican a partir del número o de ese mismo texto (exacto, mayúsculas incluidas). Dentro de los DPT estructurados el decodificador devuelve ambos, como `campo` y `campoName`. Los valores que la norma reserva se rechazan al codificar y se decodifican como `"reserved"`. `enumerationOf` da los códigos y textos de un DPT o de un campo, por ejemplo para llenar un selector.
+- **Unidades**: los DPT con unidad (5.003, 8.xxx, 12.100, 202.xxx a 205.xxx, 212.xxx, 257.xxx, 273.xxx…) se decodifican como `{ value, unit }` o llevan un campo `unit`. Al codificar, la unidad es opcional. Los tiempos en pasos de 10 o 100 ms se expresan en segundos.
+- **Octeto de estado/orden (Z8)** de 200.xxx a 205.xxx, 218.xxx y 229.001: el decodificador devuelve `status`, `command` y `commandName`. Para codificar se da `status` (las banderas del DPT 21.001) o `command` (0 a 6).
+- **Banderas**: son booleanos (`true` = bit a 1), y las listas de canales o contactos son arrays de booleanos (`channels[0]` es el primer canal). Los bits reservados se escriben a 0 y se ignoran al leer.
+- **Valores inválidos** de los flotantes de 2 octetos (7FFFh, como en 222.100 o 273.xxx) son `null`.
+- **Valores de 64 bits** de 29.xxx: se codifican a partir de un `bigint` y `decodeThis` los decodifica a `bigint` (ver el aviso en *Decodificación de Datos Entrantes*).
+
+```typescript
+// DPT 20.102 (modo HVAC): el código o el texto al codificar, el texto de la norma al decodificar
+KnxDataEncoder.encodeThis("20.102", 1); // <Buffer 01>
+KnxDataEncoder.encodeThis("20.102", "Comfort"); // <Buffer 01>
+KnxDataDecode.decodeThis("20.102", Buffer.from([0x01])); // "Comfort"
+
+// Códigos y textos de una enumeración (en las dos clases). Devuelve null si no es una enumeración
+KnxDataDecode.enumerationOf("20.102"); // { 0: "Auto", 1: "Comfort", 2: "Standby", 3: "Economy", 4: "Building Protection" }
+KnxDataDecode.enumerationOf("201.100", "value"); // la misma tabla, para el campo "value" de un DPT estructurado
+KnxDataDecode.enumerationOf("200.100", "command"); // { 0: "NormalWrite", 1: "Override", ... }
+KnxDataDecode.enumerationOf("247.600", "startDateTime.dayOfWeek"); // los campos anidados van con punto
+
+// Con un DPT conocido al compilar, los tipos salen de las tablas de la norma
+const modo = KnxDataDecode.decodeThis("20.102", buffer); // "Auto" | "Comfort" | ... | "Building Protection" | "reserved"
+if (modo !== "reserved") KnxDataEncoder.encodeThis("20.102", modo); // lo decodificado se puede volver a codificar
+KnxDataEncoder.encodeThis("20.102", 5); // error al compilar: 5 está reservado
+KnxDataDecode.enumerationOf("20.102")[1]; // tipo "Comfort"
+KnxDataDecode.enumerationOf("201.100", "status"); // error al compilar: los campos con enumeración son "value" y "command"
+
+// DPT 201.100 (modo HVAC con estado/orden)
+KnxDataEncoder.encodeThis("201.100", { value: 1, command: 0 }); // <Buffer 01 00>
+// -> { value: 1, valueName: "Comfort", status: { outOfService: false, ... }, command: 0, commandName: "NormalWrite" }
+KnxDataDecode.decodeThis("201.100", Buffer.from([0x01, 0x00]));
+
+// DPT 213.100 (cuatro consignas de temperatura)
+KnxDataEncoder.encodeThis("213.100", { comfort: 21, standby: 19, economy: 17, buildingProtection: 7 });
+```
+
 ### Verificación Rigurosa de Datos y Diagnóstico de Errores (`InvalidParametersForDpt`)
 
 `KnxDataEncoder` valida rigurosamente los datos antes de serializarlos. Si un valor no cumple con el tipo, rango o estructura esperada, lanza un error `InvalidParametersForDpt` con diagnóstico detallado:
@@ -1169,6 +1222,7 @@ Tanto `KnxDataDecode.decodeThis()` como `KnxDataEncoder.encodeThis()` están est
 
 - **Soporte de IntelliSense**: Tu IDE sugerirá automáticamente los DPTs soportados mientras escribes el primer parámetro (números o cadenas en formato `"1.001"`, `"9.001"`).
 - **Tipado Adaptativo de Datos**: El segundo parámetro ajusta automáticamente los tipos permitidos según el DPT seleccionado (permitiendo tanto primitivos directos como envolventes `{ value }` para DPTs de valor único, u objetos estructurados para DPTs complejos).
+- **DPTs Conocidos Solo al Ejecutar**: Cuando el DPT llega en una variable `string` (de una base de datos, un proyecto ETS, una petición a una API...), el parámetro de datos de `encodeThis`, `encodeThisOnlyVerify` y `write` acepta los datos de cualquier DPT, y el codificador los valida al ejecutar. Si el DPT también puede ser `null`, se acepta además un `Buffer` ya codificado.
 - **DPTs Soportados**: Puedes consultar programáticamente el array numérico de DPTs soportados:
 
   ```typescript

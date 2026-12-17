@@ -1,6 +1,118 @@
 import {
   DPT1,
+  DPT10001,
+  DPT11001,
+  DPT12001,
+  DPT13001,
+  DPT14,
+  DPT15,
+  DPT16,
+  DPT16002,
+  DPT17001,
+  DPT18001,
+  DPT19001,
   DPT2,
+  DPT20,
+  DPTEnumerated,
+  DPT200,
+  DPT201,
+  DPT202,
+  DPT206,
+  DPT207100,
+  DPT207101,
+  DPT207102,
+  DPT207104,
+  DPT207105,
+  DPT207600,
+  DPT209100,
+  DPT209101,
+  DPT209102,
+  DPT209103,
+  DPT21001,
+  DPT21002,
+  DPT210100,
+  DPT21100,
+  DPT211000,
+  DPT211001,
+  DPT211002,
+  DPT21101,
+  DPT21102,
+  DPT21103,
+  DPT21104,
+  DPT21105,
+  DPT21106,
+  DPT211100,
+  DPT211200,
+  DPT211201,
+  DPT212,
+  DPT213,
+  DPT213101,
+  DPT214100,
+  DPT214101,
+  DPT215100,
+  DPT215101,
+  DPT21601,
+  DPT216100,
+  DPT217001,
+  DPT219001,
+  DPT220100,
+  DPT22100,
+  DPT221000,
+  DPT221001,
+  DPT22101,
+  DPT222,
+  DPT223100,
+  DPT224100,
+  DPT225001,
+  DPT225002,
+  DPT225003,
+  DPT229001,
+  DPT2301000,
+  DPT231001,
+  DPT232600,
+  DPT234001,
+  DPT235001,
+  DPT236001,
+  DPT237600,
+  DPT238001,
+  DPT238600,
+  DPT239001,
+  DPT240800,
+  DPT241800,
+  DPT242600,
+  DPT243600,
+  DPT244600,
+  DPT245600,
+  DPT246600,
+  DPT247600,
+  DPT248600,
+  DPT249600,
+  DPT250600,
+  DPT251000,
+  DPT251600,
+  DPT252600,
+  DPT253600,
+  DPT254600,
+  DPT255001,
+  DPT256001,
+  DPT257,
+  DPT26001,
+  DPT265,
+  DPT266,
+  DPT267001,
+  DPT268,
+  DPT2691200,
+  DPT270,
+  DPT27001,
+  DPT2711200,
+  DPT272600,
+  DPT273,
+  DPT274001,
+  DPT2761200,
+  DPT277,
+  DPT28001,
+  DPT281,
+  DPT29,
   DPT3,
   DPT4,
   DPT5,
@@ -11,26 +123,21 @@ import {
   DPT7,
   DPT8,
   DPT9,
-  DPT11001,
-  DPT12001,
-  DPT29,
-  DPT251600,
-  DPT10001,
-  DPT13001,
-  DPT14,
-  DPT15,
-  DPT16,
-  DPT16002,
-  DPT20,
-  DPT27001,
-  DPT28001,
-  DPT238600,
-  DPT245600,
-  DPT250600,
+  DPTChannelActivation,
 } from "../../@types/interfaces/DPTs";
 import { AllDpts } from "../../@types/types/AllDpts";
 import { DPTNotFound, InvalidParametersForDpt } from "../../errors/DPTNotFound";
 import { KNXData } from "./KNXData";
+import {
+  DPT_ENUMERATION_IDS,
+  DPT_ENUMERATIONS,
+  DptEnumeration,
+  enumerationTable,
+  OWN_METHOD_ENUMERATIONS,
+  VALUE_COMMAND,
+} from "./KNXDataEnumerations";
+import { EnumeratedInput } from "../../@types/types/Enumerations";
+import { DPT_LAYOUT_IDS, DPT_LAYOUTS, DptField, DptLayout, LayoutData, STATUS } from "./KNXDataLayouts";
 
 export class KnxDataEncoder extends KNXData {
   private constructor() {
@@ -163,42 +270,9 @@ export class KnxDataEncoder extends KNXData {
   }
 
   private static isValueOnlyDpt(dptNum: number): boolean {
-    const main = Math.floor(dptNum / 1000) || dptNum;
-    return (
-      dptNum === 1 ||
-      main === 1 ||
-      dptNum === 5 ||
-      dptNum === 5001 ||
-      dptNum === 5002 ||
-      main === 5 ||
-      dptNum === 6 ||
-      dptNum === 6001 ||
-      dptNum === 6010 ||
-      (main === 6 && dptNum !== 6020) ||
-      dptNum === 7 ||
-      (dptNum >= 7001 && dptNum <= 7013) ||
-      main === 7 ||
-      dptNum === 8 ||
-      main === 8 ||
-      dptNum === 9 ||
-      main === 9 ||
-      dptNum === 12 ||
-      (dptNum >= 12001 && dptNum <= 12102) ||
-      main === 12 ||
-      dptNum === 13 ||
-      (dptNum >= 13001 && dptNum <= 13100) ||
-      main === 13 ||
-      dptNum === 14 ||
-      main === 14 ||
-      dptNum === 20 ||
-      (dptNum >= 20001 && dptNum <= 20022) ||
-      main === 20 ||
-      dptNum === 28001 ||
-      dptNum === 28 ||
-      main === 28 ||
-      dptNum === 29 ||
-      main === 29
-    );
+    if (dptNum === 6020) return false;
+    const main = this.getMainDpt(dptNum);
+    return main !== null && [1, 5, 6, 7, 8, 9, 12, 13, 14, 17, 20, 23, 24, 28, 29, 31, 234].includes(main);
   }
 
   private static validateDptData(dptNum: number, rawData: any): any {
@@ -258,8 +332,17 @@ export class KnxDataEncoder extends KNXData {
         });
         return data;
 
+      case 4002:
+        this.validateProperty(4002, data, "char", "string", {
+          custom: (val: string) =>
+            (val.length === 1 && this.isLatin1(val)) || "String must contain exactly one ISO-8859-1 character",
+        });
+        return data;
+
       case 5:
-        this.validateProperty(5, data, "value", "number", { min: 0, max: 255 });
+      case 5004:
+      case 5010:
+        this.validateProperty(dptNum, data, "value", "number", { min: 0, max: 255 });
         return data;
 
       case 5001:
@@ -267,7 +350,12 @@ export class KnxDataEncoder extends KNXData {
         return data;
 
       case 5002:
-        this.validateProperty(5002, data, "value", "number", { min: 0, max: 360 });
+      case 5003:
+        this.validateProperty(dptNum, data, "value", "number", { min: 0, max: 360 });
+        return data;
+
+      case 5006:
+        this.validateProperty(5006, data, "value", "number", { min: 0, max: 254, integer: true });
         return data;
 
       case 6:
@@ -290,6 +378,7 @@ export class KnxDataEncoder extends KNXData {
       case 7011:
       case 7012:
       case 7013:
+      case 7600:
         this.validateProperty(dptNum, data, "value", "number", { min: 0, max: 65535 });
         return data;
 
@@ -312,11 +401,32 @@ export class KnxDataEncoder extends KNXData {
         return data;
 
       case 8:
-        this.validateProperty(8, data, "value", "number", { min: -32768, max: 32767 });
+      case 8001:
+      case 8002:
+      case 8005:
+      case 8006:
+      case 8007:
+      case 8011:
+      case 8012:
+        this.validateProperty(dptNum, data, "value", "number", { min: -32768, max: 32767 });
+        return data;
+
+      case 8003:
+        this.validateProperty(8003, data, "value", "number", { min: -327.68, max: 327.67 });
+        return data;
+
+      case 8004:
+        this.validateProperty(8004, data, "value", "number", { min: -3276.8, max: 3276.7 });
+        return data;
+
+      case 8010:
+        // 327.67 se codificaría como 7FFFh, que es el valor no válido
+        this.validateProperty(8010, data, "value", "number", { min: -327.68, max: 327.66 });
         return data;
 
       case 9:
-        this.validateProperty(9, data, "value", "number");
+        // 670760.96 sería 7FFFh, el valor no válido: el máximo que se puede enviar es 670433.28
+        this.validateProperty(9, data, "value", "number", { min: -671088.64, max: 670433.28 });
         return data;
 
       case 10001:
@@ -337,9 +447,12 @@ export class KnxDataEncoder extends KNXData {
       case 12100:
       case 12101:
       case 12102:
+      case 121200:
+      case 121201:
         this.validateProperty(dptNum, data, "value", "number", { min: 0, max: 0xffffffff });
         return data;
 
+      case 13:
       case 13001:
       case 13010:
       case 13011:
@@ -349,6 +462,8 @@ export class KnxDataEncoder extends KNXData {
       case 13015:
       case 13016:
       case 13100:
+      case 131200:
+      case 131201:
         this.validateProperty(dptNum, data, "value", "number", { min: -2147483648, max: 2147483647 });
         return data;
 
@@ -392,6 +507,12 @@ export class KnxDataEncoder extends KNXData {
         });
         return data;
 
+      case 16001:
+        this.validateProperty(16001, data, "text", "string", {
+          custom: (val: string) => this.isLatin1(val.slice(0, 14)) || "Text must only contain ISO-8859-1 characters",
+        });
+        return data;
+
       case 16002:
         this.validateProperty(16002, data, "hex", "string", {
           custom: (val: string) => {
@@ -404,58 +525,40 @@ export class KnxDataEncoder extends KNXData {
         });
         return data;
 
+      case 17001:
+        this.validateProperty(17001, data, "value", "number", { min: 0, max: 63, integer: true });
+        return data;
+
       case 20:
         this.validateProperty(20, data, "value", "number", { min: 0, max: 255 });
         return data;
       case 20001:
-        this.validateProperty(20001, data, "value", "number", { min: 0, max: 3 });
-        return data;
       case 20002:
-        this.validateProperty(20002, data, "value", "number", { min: 0, max: 2 });
-        return data;
       case 20003:
-        this.validateProperty(20003, data, "value", "number", { min: 0, max: 2 });
-        return data;
       case 20004:
-        this.validateProperty(20004, data, "value", "number", { min: 0, max: 3 });
-        return data;
       case 20005:
-        this.validateProperty(20005, data, "value", "number", { min: 0, max: 2 });
-        return data;
       case 20006:
-        this.validateProperty(20006, data, "value", "number", {
-          enum: [0, 1, 10, 11, 12, 13, 14, 20, 30, 40, 50],
+      case 20007:
+      case 20008:
+      case 20011:
+      case 20012:
+      case 20013:
+      case 20014:
+      case 20017:
+      case 20020:
+      case 20021:
+      case 20022:
+        // Solo los códigos con texto propio: el resto están reservados
+        this.validateProperty(dptNum, data, "value", "number", {
+          enum: this.codesOf(OWN_METHOD_ENUMERATIONS[dptNum as keyof typeof OWN_METHOD_ENUMERATIONS]),
         });
         return data;
-      case 20007:
-        this.validateProperty(20007, data, "value", "number", { min: 0, max: 3 });
-        return data;
-      case 20008:
-        this.validateProperty(20008, data, "value", "number", { min: 0, max: 2 });
-        return data;
-      case 20011:
-        this.validateProperty(20011, data, "value", "number", { min: 0, max: 18 });
-        return data;
-      case 20012:
-        this.validateProperty(20012, data, "value", "number", { min: 0, max: 4 });
-        return data;
-      case 20013:
-        this.validateProperty(20013, data, "value", "number", { min: 0, max: 25 });
-        return data;
-      case 20014:
-        this.validateProperty(20014, data, "value", "number", { min: 0, max: 12 });
-        return data;
-      case 20017:
-        this.validateProperty(20017, data, "value", "number", { min: 0, max: 4 });
-        return data;
-      case 20020:
-        this.validateProperty(20020, data, "value", "number", { enum: [1, 2] });
-        return data;
-      case 20021:
-        this.validateProperty(20021, data, "value", "number", { min: 0, max: 9 });
-        return data;
-      case 20022:
-        this.validateProperty(20022, data, "value", "number", { min: 0, max: 2 });
+
+      case 24001:
+        this.validateProperty(24001, data, "value", "string", {
+          custom: (val: string) =>
+            (this.isLatin1(val) && !val.includes("\0")) || "Text must only contain ISO-8859-1 characters, without NUL",
+        });
         return data;
 
       case 27001:
@@ -465,14 +568,36 @@ export class KnxDataEncoder extends KNXData {
 
       case 28:
       case 28001:
-        this.validateProperty(dptNum, data, "value", "string");
+        // El NUL marca el final del texto
+        this.validateProperty(dptNum, data, "value", "string", {
+          custom: (val: string) => !val.includes("\0") || "Text must not contain NUL characters",
+        });
         return data;
 
       case 29:
-        this.validateProperty(29, data, "value", "bigint", {
+      case 29010:
+      case 29011:
+      case 29012:
+        this.validateProperty(dptNum, data, "value", "bigint", {
           min: -9223372036854775808n,
           max: 9223372036854775807n,
         });
+        return data;
+
+      case 231001:
+        this.validateProperty(231001, data, "language", "string", { custom: this.isAlpha2 });
+        this.validateProperty(231001, data, "region", "string", { custom: this.isAlpha2 });
+        return data;
+
+      case 232600:
+        this.validateProperty(232600, data, "R", "number", { min: 0, max: 255, integer: true });
+        this.validateProperty(232600, data, "G", "number", { min: 0, max: 255, integer: true });
+        this.validateProperty(232600, data, "B", "number", { min: 0, max: 255, integer: true });
+        return data;
+
+      case 234001:
+      case 234002:
+        this.validateProperty(dptNum, data, "value", "string", { custom: this.isAlpha2 });
         return data;
 
       case 238600:
@@ -488,7 +613,8 @@ export class KnxDataEncoder extends KNXData {
         this.validateProperty(245600, data, "SF", "number", { min: 0, max: 3, integer: true });
         this.validateProperty(245600, data, "SD", "number", { min: 0, max: 3, integer: true });
         this.validateProperty(245600, data, "SP", "number", { min: 0, max: 3, integer: true });
-        this.validateProperty(245600, data, "LDTR", "number", { min: 0, max: 65535, integer: true });
+        // Minutos de descarga de la batería: 510 significa 510 o más
+        this.validateProperty(245600, data, "LDTR", "number", { min: 0, max: 510, integer: true });
         this.validateProperty(245600, data, "LPDTR", "number", { min: 0, max: 255, integer: true });
         return data;
 
@@ -512,8 +638,253 @@ export class KnxDataEncoder extends KNXData {
         this.validateProperty(251600, data, "mW", "number", { enum: [0, 1] });
         return data;
 
+      case 267001:
+        this.validateProperty(267001, data, "text", "string", {
+          custom: (val: string) => !val.includes("\0") || "Text must not contain NUL characters",
+        });
+        this.encodeFields(267001, DPT_LAYOUTS[19001], data.dateTime, Buffer.alloc(8), 0, "dateTime.");
+        return data;
+
       default:
-        throw new DPTNotFound();
+        // Los DPT de las tablas se validan campo a campo mientras se codifican
+        this.encodeFromTables(dptNum, data);
+        return data;
+    }
+  }
+
+  private static isAlpha2(this: void, val: string) {
+    return /^[A-Za-z]{2}$/.test(val) || "Code must have exactly two letters";
+  }
+
+  private static isLatin1(val: string) {
+    return Buffer.from(val, "latin1").toString("latin1") === val;
+  }
+
+  /**
+   * Encodes a DPT defined in DPT_ENUMERATIONS or DPT_LAYOUTS
+   */
+  private static encodeFromTables(dptNum: number, data: any): Buffer {
+    if (this.isKeyOf(DPT_ENUMERATIONS, dptNum)) return this.encodeEnumeration(dptNum, data);
+    if (this.isKeyOf(DPT_LAYOUTS, dptNum)) return this.encodeLayout(dptNum, data as never);
+    throw new DPTNotFound();
+  }
+
+  /**
+   * Encodes a DPT that is an enumeration (DPT_ENUMERATIONS). The reserved values are rejected.
+   */
+  private static encodeEnumeration(dpt: keyof typeof DPT_ENUMERATIONS, data: DPTEnumerated): Buffer {
+    const value = this.extractValue(this.enumerationCode(dpt, data));
+    this.validateProperty(dpt, { value }, "value", "number", { enum: this.codesOf(DPT_ENUMERATIONS[dpt]) });
+    return Buffer.from([value]);
+  }
+
+  /**
+   * Replaces the text of an enumeration with its code ("Comfort" -> 1 in 20.102). Any other data is returned as it is,
+   * to be validated afterwards.
+   */
+  private static enumerationCode(dptNum: number, data: unknown): DPT20 {
+    const text = typeof data === "object" && data !== null && "value" in data ? data.value : data;
+    const values = enumerationTable(dptNum);
+    if (typeof text !== "string" || values === undefined) return data as DPT20;
+
+    const code = Object.keys(values).find((key) => values[Number(key)] === text);
+    if (code === undefined) {
+      throw new InvalidParametersForDpt({
+        dpt: dptNum,
+        property: "value",
+        expected: `a code or one of these texts: ${Object.values(values)
+          .map((value) => JSON.stringify(value))
+          .join(", ")}`,
+        received: text,
+      });
+    }
+    return Number(code);
+  }
+
+  private static codesOf(values: DptEnumeration) {
+    return Object.keys(values).map(Number);
+  }
+
+  /**
+   * Encodes a DPT made up of several fields (DPT_LAYOUTS)
+   */
+  private static encodeLayout<Dpt extends keyof typeof DPT_LAYOUTS>(dpt: Dpt, data: LayoutData<Dpt>): Buffer {
+    const layout: DptLayout<any> = DPT_LAYOUTS[dpt];
+    const buffer = Buffer.alloc(layout.bits / 8);
+    this.encodeFields(dpt, layout, data, buffer, 0, "");
+    return buffer;
+  }
+
+  /**
+   * @param position First bit of the structure, counting from the most significant bit of the buffer.
+   * @param path Prefix of the property names in the errors (for example "registers[2].").
+   */
+  private static encodeFields(
+    dpt: number,
+    layout: DptLayout<any>,
+    data: any,
+    buffer: Buffer,
+    position: number,
+    path: string,
+  ): void {
+    if (typeof data !== "object" || data === null) {
+      throw new InvalidParametersForDpt({
+        dpt,
+        property: path.slice(0, -1) || undefined,
+        expected: "object",
+        received: data,
+      });
+    }
+    for (const field of layout.fields) {
+      this.encodeField(dpt, field, data, buffer, position, path);
+      position += field.bits;
+    }
+    const violation = layout.check?.(data);
+    if (violation) {
+      throw new InvalidParametersForDpt({
+        dpt,
+        property: path + violation.property,
+        expected: violation.expected,
+        received: data[violation.property],
+      });
+    }
+  }
+
+  private static encodeField(
+    dpt: number,
+    field: DptField,
+    data: any,
+    buffer: Buffer,
+    position: number,
+    path: string,
+  ): void {
+    /** Escribe el bit n del campo, contando desde el menos significativo */
+    const setBit = (n: number, value: boolean) =>
+      this.writeBits(buffer, position + field.bits - 1 - n, 1, value ? 1 : 0);
+
+    /** Devuelve una propiedad ya validada. Los errores la nombran con su ruta */
+    const read = (
+      name: string,
+      type: "number" | "string" | "boolean",
+      options?: Parameters<typeof this.validateProperty>[4],
+    ) => {
+      const label = path + name;
+      this.validateProperty(dpt, name in data ? { [label]: data[name] } : {}, label, type, options);
+      return data[name];
+    };
+
+    const readList = (name: string, length: number): any[] => {
+      const list = data[name];
+      if (!Array.isArray(list) || list.length !== length) {
+        throw new InvalidParametersForDpt({
+          dpt,
+          property: path + name,
+          expected: `array of ${length} elements`,
+          received: list,
+        });
+      }
+      return Array.from(list);
+    };
+
+    switch (field.kind) {
+      case "reserved":
+      case "unit":
+        return;
+
+      case "bitset":
+        field.names.forEach((name, n) => {
+          if (name !== null) setBit(n, read(name, "boolean"));
+        });
+        return;
+
+      case "channels":
+        readList(field.name, field.bits).forEach((value, n) => {
+          const label = `${path}${field.name}[${n}]`;
+          this.validateProperty(dpt, { [label]: value }, label, "boolean");
+          setBit(n, value);
+        });
+        return;
+
+      case "number": {
+        const { min, max, integer, offset, span, per } = field;
+        const value = read(field.name, "number", { min, max, integer });
+        this.writeBits(buffer, position, field.bits, Math.round(((value - offset) / span) * per));
+        return;
+      }
+
+      case "enumeration":
+        this.writeBits(buffer, position, field.bits, read(field.name, "number", { enum: this.codesOf(field.values) }));
+        return;
+
+      case "float": {
+        if (field.bits === 16 && data[field.name] === null) {
+          buffer.writeUInt16BE(0x7fff, position / 8);
+          return;
+        }
+        const value = read(field.name, "number", { min: field.min, max: field.max });
+        (field.bits === 16 ? this.encodeDpt9(value) : this.encodeDpt14(value)).copy(buffer, position / 8);
+        return;
+      }
+
+      case "text": {
+        const maxLength = field.bits / 8 - 1;
+        const text = read(field.name, "string", {
+          custom: (val: string) =>
+            (Buffer.byteLength(val) <= maxLength && !val.includes("\0")) ||
+            `Text must not contain NUL characters nor exceed ${maxLength} bytes in UTF-8`,
+        });
+        buffer.write(text, position / 8);
+        return;
+      }
+
+      case "statusCommand": {
+        const { status, command } = data;
+        if (status === undefined && command === undefined) {
+          throw new InvalidParametersForDpt({
+            dpt,
+            property: `${path}status`,
+            expected: 'either "status", to inform, or "command", to write',
+            received: undefined,
+          });
+        }
+        if (status === undefined) {
+          buffer[position / 8] = read("command", "number", { enum: this.codesOf(VALUE_COMMAND) });
+          return;
+        }
+        this.encodeFields(dpt, STATUS, status, buffer, position, `${path}status.`);
+        const octet = buffer[position / 8];
+        if (command !== undefined && command !== octet) {
+          throw new InvalidParametersForDpt({
+            dpt,
+            property: `${path}command`,
+            expected: `${octet}, as it shares its octet with "status", or only one of the two`,
+            received: command,
+          });
+        }
+        return;
+      }
+
+      case "group": {
+        const { name, layout, count } = field;
+        if (count === undefined) {
+          this.encodeFields(dpt, layout, data[name], buffer, position, `${path}${name}.`);
+          return;
+        }
+        readList(name, count).forEach((item, index) => {
+          this.encodeFields(dpt, layout, item, buffer, position + index * layout.bits, `${path}${name}[${index}].`);
+        });
+        return;
+      }
+    }
+  }
+
+  /**
+   * Writes an integer, most significant bit first. Negative numbers are written in two's complement.
+   */
+  private static writeBits(buffer: Buffer, position: number, bits: number, value: number): void {
+    for (let i = position + bits - 1; i >= position; i--) {
+      buffer[i >> 3] |= (value & 1) << (7 - (i & 7));
+      value = Math.floor(value / 2);
     }
   }
 
@@ -521,11 +892,9 @@ export class KnxDataEncoder extends KNXData {
    * Determines if a DPT is packed into the APCI (<= 6 bits)
    */
   public static isShortDpt(dpt: any): boolean {
-    const dptNum = this.getDptNumber(dpt);
-    if (dptNum === null) return false;
-    // DPT 1 (1 bit), 2 (2 bits), 3 (4 bits) son "short"
-    const main = Math.floor(dptNum / 1000) || dptNum;
-    return main >= 1 && main <= 3;
+    // DPT 1 (1 bit), 2 (2 bits), 3 (4 bits), 23 (2 bits) y 31 (3 bits) son "short"
+    const main = this.getMainDpt(dpt);
+    return main !== null && [1, 2, 3, 23, 31].includes(main);
   }
 
   // #region Method for encoding dpts
@@ -533,13 +902,11 @@ export class KnxDataEncoder extends KNXData {
     dpt: T,
     data: AllDpts<T>,
   ): Buffer {
-    let dptNum = this.getDptNumber<T>(dpt);
+    // Si el DPT específico no tiene tratamiento propio, se usa el principal (ej: 9.001 -> 9)
+    const dptNum = this.resolveDpt(dpt);
     if (dptNum === null) throw new DPTNotFound();
 
-    // Si el DPT específico no existe, intentamos usar el principal (ej: 5.003 -> 5)
-    dptNum = this.fallbackDPT(dptNum);
-
-    const validData = this.validateDptData(dptNum, data);
+    const validData = this.validateDptData(dptNum, this.enumerationCode(dptNum, data));
 
     switch (dptNum) {
       case 1:
@@ -553,12 +920,22 @@ export class KnxDataEncoder extends KNXData {
       case 4:
       case 4001:
         return this.encodeDpt4001(validData as DPT4);
+      case 4002:
+        return this.encodeDpt4002(validData as DPT4);
       case 5:
         return this.encodeDpt5(validData as DPT5);
       case 5001:
         return this.encodeDpt5001(validData as DPT5001);
       case 5002:
         return this.encodeDpt5002(validData as DPT5002);
+      case 5003:
+        return this.encodeDpt5003(validData as DPT5002);
+      case 5004:
+        return this.encodeDpt5004(validData as DPT5);
+      case 5006:
+        return this.encodeDpt5006(validData as DPT5);
+      case 5010:
+        return this.encodeDpt5010(validData as DPT5);
       case 6:
       case 6001:
       case 6010:
@@ -587,8 +964,30 @@ export class KnxDataEncoder extends KNXData {
         return this.encodeDpt7012(validData as DPT7);
       case 7013:
         return this.encodeDpt7013(validData as DPT7);
+      case 7600:
+        return this.encodeDpt7600(validData as DPT7);
       case 8:
         return this.encodeDpt8(validData as DPT8);
+      case 8001:
+        return this.encodeDpt8001(validData as DPT8);
+      case 8002:
+        return this.encodeDpt8002(validData as DPT8);
+      case 8003:
+        return this.encodeDpt8003(validData as DPT8);
+      case 8004:
+        return this.encodeDpt8004(validData as DPT8);
+      case 8005:
+        return this.encodeDpt8005(validData as DPT8);
+      case 8006:
+        return this.encodeDpt8006(validData as DPT8);
+      case 8007:
+        return this.encodeDpt8007(validData as DPT8);
+      case 8010:
+        return this.encodeDpt8010(validData as DPT8);
+      case 8011:
+        return this.encodeDpt8011(validData as DPT8);
+      case 8012:
+        return this.encodeDpt8012(validData as DPT8);
       case 9:
         return this.encodeDpt9(validData as DPT9);
       case 10001:
@@ -604,6 +1003,11 @@ export class KnxDataEncoder extends KNXData {
         return this.encodeDpt12101(validData as DPT12001);
       case 12102:
         return this.encodeDpt12102(validData as DPT12001);
+      case 121200:
+        return this.encodeDpt121200(validData as DPT12001);
+      case 121201:
+        return this.encodeDpt121201(validData as DPT12001);
+      case 13:
       case 13001:
         return this.encodeDpt13001(validData as DPT13001);
       case 13002:
@@ -624,48 +1028,58 @@ export class KnxDataEncoder extends KNXData {
         return this.encodeDpt13016(validData as DPT13001);
       case 13100:
         return this.encodeDpt13100(validData as DPT13001);
+      case 131200:
+        return this.encodeDpt131200(validData as DPT13001);
+      case 131201:
+        return this.encodeDpt131201(validData as DPT13001);
       case 14:
         return this.encodeDpt14(validData as DPT14);
       case 15:
         return this.encodeDpt15(validData as DPT15);
       case 16:
         return this.encodeDpt16(validData as DPT16);
+      case 16001:
+        return this.encodeDpt16001(validData as DPT16);
       case 16002:
         return this.encodeDpt16002(validData as DPT16002);
+      case 17001:
+        return this.encodeDpt17001(validData as DPT17001);
       case 20:
         return this.encodeDpt20(validData as DPT20);
       case 20001:
-        return this.encodeDpt20001(validData as DPT20);
+        return this.encodeDpt20001(validData as EnumeratedInput<20001>);
       case 20002:
-        return this.encodeDpt20002(validData as DPT20);
+        return this.encodeDpt20002(validData as EnumeratedInput<20002>);
       case 20003:
-        return this.encodeDpt20003(validData as DPT20);
+        return this.encodeDpt20003(validData as EnumeratedInput<20003>);
       case 20004:
-        return this.encodeDpt20004(validData as DPT20);
+        return this.encodeDpt20004(validData as EnumeratedInput<20004>);
       case 20005:
-        return this.encodeDpt20005(validData as DPT20);
+        return this.encodeDpt20005(validData as EnumeratedInput<20005>);
       case 20006:
-        return this.encodeDpt20006(validData as DPT20);
+        return this.encodeDpt20006(validData as EnumeratedInput<20006>);
       case 20007:
-        return this.encodeDpt20007(validData as DPT20);
+        return this.encodeDpt20007(validData as EnumeratedInput<20007>);
       case 20008:
-        return this.encodeDpt20008(validData as DPT20);
+        return this.encodeDpt20008(validData as EnumeratedInput<20008>);
       case 20011:
-        return this.encodeDpt20011(validData as DPT20);
+        return this.encodeDpt20011(validData as EnumeratedInput<20011>);
       case 20012:
-        return this.encodeDpt20012(validData as DPT20);
+        return this.encodeDpt20012(validData as EnumeratedInput<20012>);
       case 20013:
-        return this.encodeDpt20013(validData as DPT20);
+        return this.encodeDpt20013(validData as EnumeratedInput<20013>);
       case 20014:
-        return this.encodeDpt20014(validData as DPT20);
+        return this.encodeDpt20014(validData as EnumeratedInput<20014>);
       case 20017:
-        return this.encodeDpt20017(validData as DPT20);
+        return this.encodeDpt20017(validData as EnumeratedInput<20017>);
       case 20020:
-        return this.encodeDpt20020(validData as DPT20);
+        return this.encodeDpt20020(validData as EnumeratedInput<20020>);
       case 20021:
-        return this.encodeDpt20021(validData as DPT20);
+        return this.encodeDpt20021(validData as EnumeratedInput<20021>);
       case 20022:
-        return this.encodeDpt20022(validData as DPT20);
+        return this.encodeDpt20022(validData as EnumeratedInput<20022>);
+      case 24001:
+        return this.encodeDpt24001(validData as DPT28001);
       case 27001:
         return this.encodeDpt27001(validData as DPT27001);
       case 28:
@@ -673,6 +1087,20 @@ export class KnxDataEncoder extends KNXData {
         return this.encodeDpt28001(validData as DPT28001);
       case 29:
         return this.encodeDpt29(validData as DPT29);
+      case 29010:
+        return this.encodeDpt29010(validData as DPT29);
+      case 29011:
+        return this.encodeDpt29011(validData as DPT29);
+      case 29012:
+        return this.encodeDpt29012(validData as DPT29);
+      case 231001:
+        return this.encodeDpt231001(validData as DPT231001);
+      case 232600:
+        return this.encodeDpt232600(validData as DPT232600);
+      case 234001:
+        return this.encodeDpt234001(validData as DPT234001);
+      case 234002:
+        return this.encodeDpt234002(validData as DPT234001);
       case 238600:
         return this.encodeDpt238600(validData as DPT238600);
       case 245600:
@@ -681,8 +1109,10 @@ export class KnxDataEncoder extends KNXData {
         return this.encodeDpt250600(validData as DPT250600);
       case 251600:
         return this.encodeDpt251600(validData as DPT251600);
+      case 267001:
+        return this.encodeDpt267001(validData as DPT267001);
       default:
-        throw new DPTNotFound();
+        return this.encodeFromTables(dptNum, validData);
     }
   }
 
@@ -692,12 +1122,10 @@ export class KnxDataEncoder extends KNXData {
     dpt: T,
     data: AllDpts<T>,
   ): typeof data {
-    let dptNum = this.getDptNumber(dpt);
+    const dptNum = this.resolveDpt(dpt);
     if (dptNum === null) throw new DPTNotFound();
 
-    dptNum = this.fallbackDPT(dptNum) as typeof dptNum;
-
-    this.validateDptData(dptNum, data);
+    this.validateDptData(dptNum, this.enumerationCode(dptNum, data));
     return data;
   }
 
@@ -707,12 +1135,15 @@ export class KnxDataEncoder extends KNXData {
    * List of all available DPTs
    */
   static get dptEnum() {
-    return [
-      1, 2, 3007, 3008, 4001, 5, 5001, 5002, 6, 6001, 6010, 6020, 7, 7001, 7002, 7003, 7004, 7005, 7006, 7007, 7011,
-      7012, 7013, 8, 9, 10001, 11001, 12, 12001, 12100, 12101, 12102, 13001, 13002, 13010, 13011, 13012, 13013, 13014,
-      13015, 13016, 13100, 14, 15, 16, 16002, 20, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20011, 20012,
-      20013, 20014, 20017, 20020, 20021, 20022, 27001, 28001, 29, 238600, 245600, 250600, 251600,
+    const withOwnEncoding = [
+      1, 2, 3007, 3008, 4001, 4002, 5, 5001, 5002, 5003, 5004, 5006, 5010, 6, 6001, 6010, 6020, 7, 7001, 7002, 7003,
+      7004, 7005, 7006, 7007, 7011, 7012, 7013, 7600, 8, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8010, 8011, 8012, 9,
+      10001, 11001, 12, 12001, 12100, 12101, 12102, 121200, 121201, 13, 13001, 13002, 13010, 13011, 13012, 13013, 13014,
+      13015, 13016, 13100, 131200, 131201, 14, 15, 16, 16001, 16002, 17001, 20, 20001, 20002, 20003, 20004, 20005,
+      20006, 20007, 20008, 20011, 20012, 20013, 20014, 20017, 20020, 20021, 20022, 24001, 27001, 28001, 29, 29010,
+      29011, 29012, 231001, 232600, 234001, 234002, 238600, 245600, 250600, 251600, 267001,
     ] as const;
+    return [...withOwnEncoding, ...DPT_ENUMERATION_IDS, ...DPT_LAYOUT_IDS] as const;
   }
 
   /**
@@ -792,13 +1223,22 @@ export class KnxDataEncoder extends KNXData {
   }
 
   /**
+   * DPT 4.002: DPT_Char_8859_1
+   */
+  static encodeDpt4002(data: DPT4): Buffer {
+    const { char } = this.validateDptData(4002, data);
+    return Buffer.from(char, "latin1");
+  }
+
+  /**
    * DPT5: 1 byte unsigned (0…255)
    */
   static encodeDpt5(data: DPT5): Buffer {
     const value = this.extractValue(data);
     if (value < 0 || value > 255) throw new Error("DPT5 value must be between 0 and 255");
     const buffer = Buffer.alloc(1);
-    buffer.writeUInt8(value, 0);
+    // Se redondea: escribir un decimal lo truncaría
+    buffer.writeUInt8(Math.round(value), 0);
     return buffer;
   }
 
@@ -818,6 +1258,32 @@ export class KnxDataEncoder extends KNXData {
     const value = this.extractValue(data);
     const encodedValue = Math.round((value / 360) * 255);
     return this.encodeDpt5({ value: encodedValue });
+  }
+
+  /** DPT 5.003: DPT_Angle */
+  static encodeDpt5003(data: DPT5002): Buffer {
+    return this.encodeDpt5002(data);
+  }
+
+  /**
+   * DPT 5.004: DPT_Percent_U8
+   * Percentage with a resolution of 1 %: from 0 to 255 %.
+   */
+  static encodeDpt5004(data: DPT5): Buffer {
+    return this.encodeDpt5(data);
+  }
+
+  /**
+   * DPT 5.006: DPT_Tariff
+   * From 0 (no tariff available) to 254, as 255 is reserved.
+   */
+  static encodeDpt5006(data: DPT5): Buffer {
+    return this.encodeDpt5(this.validateDptData(5006, data));
+  }
+
+  /** DPT 5.010: DPT_Value_1_Ucount */
+  static encodeDpt5010(data: DPT5): Buffer {
+    return this.encodeDpt5(data);
   }
 
   /**
@@ -863,7 +1329,8 @@ export class KnxDataEncoder extends KNXData {
     const value = this.extractValue(data);
     if (value < 0 || value > 65535) throw new Error("DPT7 value must be between 0 and 65535");
     const buffer = Buffer.alloc(2);
-    buffer.writeUInt16BE(value, 0);
+    // Se redondea: escribir un decimal lo truncaría
+    buffer.writeUInt16BE(Math.round(value), 0);
     return buffer;
   }
 
@@ -941,6 +1408,11 @@ export class KnxDataEncoder extends KNXData {
     return this.encodeDpt7(data);
   }
 
+  /** DPT 7.600: DPT_Absolute_Colour_Temperature */
+  static encodeDpt7600(data: DPT7): Buffer {
+    return this.encodeDpt7(data);
+  }
+
   /**
    * Encodes a 2-octet value (DPT8) in two's complement notation.
    * Range: [-32768 … 32767]
@@ -954,8 +1426,69 @@ export class KnxDataEncoder extends KNXData {
       throw new Error("DPT8 value must be between -32768 and 32767");
     }
     const buffer = Buffer.alloc(2);
-    buffer.writeInt16BE(value, 0);
+    // Se redondea: escribir un decimal lo truncaría. Un -32768.4 redondea a -32768
+    buffer.writeInt16BE(Math.round(value), 0);
     return buffer;
+  }
+
+  /** DPT 8.001: DPT_Value_2_Count */
+  static encodeDpt8001(data: DPT8): Buffer {
+    return this.encodeDpt8(data);
+  }
+
+  /** DPT 8.002: DPT_DeltaTimeMsec */
+  static encodeDpt8002(data: DPT8): Buffer {
+    return this.encodeDpt8(data);
+  }
+
+  /**
+   * DPT 8.003: DPT_DeltaTime10MSec
+   * Value in seconds, with a resolution of 10 ms.
+   */
+  static encodeDpt8003(data: DPT8): Buffer {
+    return this.encodeDpt8({ value: Math.round(this.extractValue(data) * 100) });
+  }
+
+  /**
+   * DPT 8.004: DPT_DeltaTime100MSec
+   * Value in seconds, with a resolution of 100 ms.
+   */
+  static encodeDpt8004(data: DPT8): Buffer {
+    return this.encodeDpt8({ value: Math.round(this.extractValue(data) * 10) });
+  }
+
+  /** DPT 8.005: DPT_DeltaTimeSec */
+  static encodeDpt8005(data: DPT8): Buffer {
+    return this.encodeDpt8(data);
+  }
+
+  /** DPT 8.006: DPT_DeltaTimeMin */
+  static encodeDpt8006(data: DPT8): Buffer {
+    return this.encodeDpt8(data);
+  }
+
+  /** DPT 8.007: DPT_DeltaTimeHrs */
+  static encodeDpt8007(data: DPT8): Buffer {
+    return this.encodeDpt8(data);
+  }
+
+  /**
+   * DPT 8.010: DPT_Percent_V16
+   * From -327.68 to 327.66 %, as 0x7FFF (327.67 %) denotes invalid data.
+   */
+  static encodeDpt8010(data: DPT8): Buffer {
+    const { value } = this.validateDptData(8010, data);
+    return this.encodeDpt8({ value: Math.round(value * 100) });
+  }
+
+  /** DPT 8.011: DPT_Rotation_Angle */
+  static encodeDpt8011(data: DPT8): Buffer {
+    return this.encodeDpt8(data);
+  }
+
+  /** DPT 8.012: DPT_Length_m */
+  static encodeDpt8012(data: DPT8): Buffer {
+    return this.encodeDpt8(data);
   }
 
   static encodeDpt9(data: DPT9): Buffer {
@@ -963,6 +1496,10 @@ export class KnxDataEncoder extends KNXData {
     // 1. Manejo de seguridad para valores no numéricos
     if (isNaN(value) || !isFinite(value)) {
       return Buffer.from([0x7f, 0xff]);
+    }
+    // Fuera de este rango la mantisa no cabe en 11 bits y el valor se desbordaría
+    if (value < -671088.64 || value > 670433.28) {
+      throw new Error("DPT9 value must be between -671088.64 and 670433.28");
     }
 
     // 2. Cálculo inicial de la mantisa según la fórmula: Float = (0.01 * M) * 2^E
@@ -1072,7 +1609,7 @@ export class KnxDataEncoder extends KNXData {
     }
 
     // Octeto 3 (MSB): r3 (reservado 0) + U5 (día)
-    const octet3 = (day & 0x1f) ^ 0x80;
+    const octet3 = day & 0x1f;
     // Octeto 2: r4 (reservado 0) + U4 (mes)
     const octet2 = month & 0x0f;
     // Octeto 1 (LSB): r1 (reservado 0) + U7 (año)
@@ -1092,7 +1629,8 @@ export class KnxDataEncoder extends KNXData {
       throw new Error("DPT 12.001 value must be between 0 and 4294967295");
     }
     const buffer = Buffer.alloc(4);
-    buffer.writeUInt32BE(value, 0);
+    // Se redondea: escribir un decimal lo truncaría
+    buffer.writeUInt32BE(Math.round(value), 0);
     return buffer;
   }
 
@@ -1118,6 +1656,22 @@ export class KnxDataEncoder extends KNXData {
   }
 
   /**
+   * DPT 12.1200: DPT_VolumeLiquid_Litre
+   * Value in litres.
+   */
+  static encodeDpt121200(data: DPT12001): Buffer {
+    return this.encodeDpt12001(data);
+  }
+
+  /**
+   * DPT 12.1201: DPT_Volume_m3
+   * Value in cubic metres.
+   */
+  static encodeDpt121201(data: DPT12001): Buffer {
+    return this.encodeDpt12001(data);
+  }
+
+  /**
    * Encodes DPT 13.001: DPT_Value_4_Count
    * @param data Object with { value } property or direct numeric value.
    * @returns 4-octet Buffer with encoded value in big-endian format.
@@ -1128,7 +1682,8 @@ export class KnxDataEncoder extends KNXData {
       throw new Error("DPT 13.001 value must be between -2147483648 and 2147483647");
     }
     const buffer = Buffer.alloc(4);
-    buffer.writeInt32BE(value, 0);
+    // Se redondea: escribir un decimal lo truncaría
+    buffer.writeInt32BE(Math.round(value), 0);
     return buffer;
   }
 
@@ -1203,6 +1758,22 @@ export class KnxDataEncoder extends KNXData {
   }
 
   /**
+   * DPT 13.1200: DPT_DeltaVolumeLiquid_Litre
+   * Value in litres.
+   */
+  static encodeDpt131200(data: DPT13001): Buffer {
+    return this.encodeDpt13001(data);
+  }
+
+  /**
+   * DPT 13.1201: DPT_DeltaVolume_m3
+   * Value in cubic metres.
+   */
+  static encodeDpt131201(data: DPT13001): Buffer {
+    return this.encodeDpt13001(data);
+  }
+
+  /**
    * Encodes DPT14: 4-Octet Float Value (IEEE 754 single precision).
    */
   static encodeDpt14(data: DPT14): Buffer {
@@ -1252,6 +1823,17 @@ export class KnxDataEncoder extends KNXData {
   }
 
   /**
+   * DPT 16.001: DPT_String_8859_1
+   * As DPT 16.000, it is cut to 14 characters.
+   */
+  static encodeDpt16001(data: DPT16): Buffer {
+    const { text } = this.validateDptData(16001, data);
+    const buffer = Buffer.alloc(14);
+    buffer.write(text, "latin1");
+    return buffer;
+  }
+
+  /**
    * Encodes DPT 16.002 (unofficial) into 14 octets.
    */
   static encodeDpt16002({ hex }: DPT16002): Buffer {
@@ -1274,6 +1856,25 @@ export class KnxDataEncoder extends KNXData {
   }
 
   /**
+   * DPT 17.001: DPT_SceneNumber
+   * Scene from 0 to 63 (ETS and the push buttons show it as 1 to 64).
+   */
+  static encodeDpt17001(data: DPT17001): Buffer {
+    const { value } = this.validateDptData(17001, data);
+    return Buffer.from([value]);
+  }
+
+  /** DPT 18.001: DPT_SceneControl */
+  static encodeDpt18001(data: DPT18001): Buffer {
+    return this.encodeLayout(18001, data);
+  }
+
+  /** DPT 19.001: DPT_DateTime */
+  static encodeDpt19001(data: DPT19001): Buffer {
+    return this.encodeLayout(19001, data);
+  }
+
+  /**
    * Encodes DPT20: Datapoint Type N8
    */
   static encodeDpt20(data: DPT20): Buffer {
@@ -1289,10 +1890,11 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.001: DPT_SCLOMode
    */
-  static encodeDpt20001(data: DPT20): Buffer {
-    const value = this.extractValue(data);
-    if (value < 0 || value > 3) {
-      throw new Error("DPT 20.001 value must be between 0 and 3");
+  static encodeDpt20001(data: EnumeratedInput<20001>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20001, data));
+    // 3 está reservado
+    if (value < 0 || value > 2) {
+      throw new Error("DPT 20.001 value must be between 0 and 2");
     }
     const buffer = Buffer.alloc(1);
     buffer.writeUInt8(value, 0);
@@ -1302,8 +1904,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.002: DPT_BuildingMode
    */
-  static encodeDpt20002(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20002(data: EnumeratedInput<20002>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20002, data));
     if (value < 0 || value > 2) {
       throw new Error("DPT 20.002 value must be between 0 and 2");
     }
@@ -1315,8 +1917,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.003: DPT_OccMode
    */
-  static encodeDpt20003(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20003(data: EnumeratedInput<20003>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20003, data));
     if (value < 0 || value > 2) {
       throw new Error("DPT 20.003 value must be between 0 and 2");
     }
@@ -1328,8 +1930,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.004: DPT_Priority
    */
-  static encodeDpt20004(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20004(data: EnumeratedInput<20004>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20004, data));
     if (value < 0 || value > 3) {
       throw new Error("DPT 20.004 value must be between 0 and 3");
     }
@@ -1341,8 +1943,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.005: DPT_LightApplicationMode
    */
-  static encodeDpt20005(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20005(data: EnumeratedInput<20005>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20005, data));
     if (value < 0 || value > 2) {
       throw new Error("DPT 20.005 value must be between 0 and 2");
     }
@@ -1354,8 +1956,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.006: DPT_ApplicationArea
    */
-  static encodeDpt20006(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20006(data: EnumeratedInput<20006>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20006, data));
     const validValues = [0, 1, 10, 11, 12, 13, 14, 20, 30, 40, 50];
     if (!validValues.includes(value)) {
       throw new Error("DPT 20.006 value must be one of: " + validValues.join(", "));
@@ -1368,10 +1970,11 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.007: DPT_AlarmClassType
    */
-  static encodeDpt20007(data: DPT20): Buffer {
-    const value = this.extractValue(data);
-    if (value < 0 || value > 3) {
-      throw new Error("DPT 20.007 value must be between 0 and 3");
+  static encodeDpt20007(data: EnumeratedInput<20007>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20007, data));
+    // 0 está reservado
+    if (value < 1 || value > 3) {
+      throw new Error("DPT 20.007 value must be between 1 and 3");
     }
     const buffer = Buffer.alloc(1);
     buffer.writeUInt8(value, 0);
@@ -1381,8 +1984,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.008: DPT_PSUMode
    */
-  static encodeDpt20008(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20008(data: EnumeratedInput<20008>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20008, data));
     if (value < 0 || value > 2) {
       throw new Error("DPT 20.008 value must be between 0 and 2");
     }
@@ -1394,8 +1997,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.011: DPT_ErrorClass_System
    */
-  static encodeDpt20011(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20011(data: EnumeratedInput<20011>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20011, data));
     if (value < 0 || value > 18) {
       throw new Error("DPT 20.011 value must be between 0 and 18");
     }
@@ -1407,8 +2010,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.012: DPT_ErrorClass_HVAC
    */
-  static encodeDpt20012(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20012(data: EnumeratedInput<20012>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20012, data));
     if (value < 0 || value > 4) {
       throw new Error("DPT 20.012 value must be between 0 and 4");
     }
@@ -1420,8 +2023,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.013: DPT_Time_Delay
    */
-  static encodeDpt20013(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20013(data: EnumeratedInput<20013>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20013, data));
     if (value < 0 || value > 25) {
       throw new Error("DPT 20.013 value must be between 0 and 25");
     }
@@ -1433,8 +2036,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.014: DPT_Beaufort_Wind_Force_Scale
    */
-  static encodeDpt20014(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20014(data: EnumeratedInput<20014>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20014, data));
     if (value < 0 || value > 12) {
       throw new Error("DPT 20.014 value must be between 0 and 12");
     }
@@ -1446,8 +2049,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.017: DPT_SensorSelect
    */
-  static encodeDpt20017(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20017(data: EnumeratedInput<20017>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20017, data));
     if (value < 0 || value > 4) {
       throw new Error("DPT 20.017 value must be between 0 and 4");
     }
@@ -1459,8 +2062,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.020: DPT_ActuatorConnectType
    */
-  static encodeDpt20020(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20020(data: EnumeratedInput<20020>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20020, data));
     if (value !== 1 && value !== 2) {
       throw new Error("DPT 20.020 value must be either 1 (SensorConnection) or 2 (ControllerConnection)");
     }
@@ -1472,8 +2075,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.021: DPT_Cloud_Cover
    */
-  static encodeDpt20021(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20021(data: EnumeratedInput<20021>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20021, data));
     if (value < 0 || value > 9) {
       throw new Error("DPT 20.021 value must be between 0 and 9");
     }
@@ -1485,8 +2088,8 @@ export class KnxDataEncoder extends KNXData {
   /**
    * DPT 20.022: DPT_PowerReturnMode
    */
-  static encodeDpt20022(data: DPT20): Buffer {
-    const value = this.extractValue(data);
+  static encodeDpt20022(data: EnumeratedInput<20022>): Buffer {
+    const value = this.extractValue(this.enumerationCode(20022, data));
     if (value < 0 || value > 2) {
       throw new Error("DPT 20.022 value must be between 0 and 2");
     }
@@ -1495,13 +2098,413 @@ export class KnxDataEncoder extends KNXData {
     return buffer;
   }
 
+  /** DPT 20.100: DPT_FuelType */
+  static encodeDpt20100(data: EnumeratedInput<20100>): Buffer {
+    return this.encodeEnumeration(20100, data);
+  }
+
+  /** DPT 20.101: DPT_BurnerType */
+  static encodeDpt20101(data: EnumeratedInput<20101>): Buffer {
+    return this.encodeEnumeration(20101, data);
+  }
+
+  /** DPT 20.102: DPT_HVACMode */
+  static encodeDpt20102(data: EnumeratedInput<20102>): Buffer {
+    return this.encodeEnumeration(20102, data);
+  }
+
+  /** DPT 20.103: DPT_DHWMode */
+  static encodeDpt20103(data: EnumeratedInput<20103>): Buffer {
+    return this.encodeEnumeration(20103, data);
+  }
+
+  /** DPT 20.104: DPT_LoadPriority */
+  static encodeDpt20104(data: EnumeratedInput<20104>): Buffer {
+    return this.encodeEnumeration(20104, data);
+  }
+
+  /** DPT 20.105: DPT_HVACContrMode */
+  static encodeDpt20105(data: EnumeratedInput<20105>): Buffer {
+    return this.encodeEnumeration(20105, data);
+  }
+
+  /** DPT 20.106: DPT_HVACEmergMode */
+  static encodeDpt20106(data: EnumeratedInput<20106>): Buffer {
+    return this.encodeEnumeration(20106, data);
+  }
+
+  /** DPT 20.107: DPT_ChangeoverMode */
+  static encodeDpt20107(data: EnumeratedInput<20107>): Buffer {
+    return this.encodeEnumeration(20107, data);
+  }
+
+  /** DPT 20.108: DPT_ValveMode */
+  static encodeDpt20108(data: EnumeratedInput<20108>): Buffer {
+    return this.encodeEnumeration(20108, data);
+  }
+
+  /** DPT 20.109: DPT_DamperMode */
+  static encodeDpt20109(data: EnumeratedInput<20109>): Buffer {
+    return this.encodeEnumeration(20109, data);
+  }
+
+  /** DPT 20.110: DPT_HeaterMode */
+  static encodeDpt20110(data: EnumeratedInput<20110>): Buffer {
+    return this.encodeEnumeration(20110, data);
+  }
+
+  /** DPT 20.111: DPT_FanMode */
+  static encodeDpt20111(data: EnumeratedInput<20111>): Buffer {
+    return this.encodeEnumeration(20111, data);
+  }
+
+  /** DPT 20.112: DPT_MasterSlaveMode */
+  static encodeDpt20112(data: EnumeratedInput<20112>): Buffer {
+    return this.encodeEnumeration(20112, data);
+  }
+
+  /** DPT 20.113: DPT_StatusRoomSetp */
+  static encodeDpt20113(data: EnumeratedInput<20113>): Buffer {
+    return this.encodeEnumeration(20113, data);
+  }
+
+  /** DPT 20.114: DPT_Metering_DeviceType */
+  static encodeDpt20114(data: EnumeratedInput<20114>): Buffer {
+    return this.encodeEnumeration(20114, data);
+  }
+
+  /** DPT 20.115: DPT_HumDehumMode */
+  static encodeDpt20115(data: EnumeratedInput<20115>): Buffer {
+    return this.encodeEnumeration(20115, data);
+  }
+
+  /** DPT 20.120: DPT_ADAType */
+  static encodeDpt20120(data: EnumeratedInput<20120>): Buffer {
+    return this.encodeEnumeration(20120, data);
+  }
+
+  /** DPT 20.121: DPT_BackupMode */
+  static encodeDpt20121(data: EnumeratedInput<20121>): Buffer {
+    return this.encodeEnumeration(20121, data);
+  }
+
+  /** DPT 20.122: DPT_StartSynchronization */
+  static encodeDpt20122(data: EnumeratedInput<20122>): Buffer {
+    return this.encodeEnumeration(20122, data);
+  }
+
+  /** DPT 20.600: DPT_Behaviour_Lock_Unlock */
+  static encodeDpt20600(data: EnumeratedInput<20600>): Buffer {
+    return this.encodeEnumeration(20600, data);
+  }
+
+  /** DPT 20.601: DPT_Behaviour_Bus_Power_Up_Down */
+  static encodeDpt20601(data: EnumeratedInput<20601>): Buffer {
+    return this.encodeEnumeration(20601, data);
+  }
+
+  /** DPT 20.602: DPT_DALI_Fade_Time */
+  static encodeDpt20602(data: EnumeratedInput<20602>): Buffer {
+    return this.encodeEnumeration(20602, data);
+  }
+
+  /** DPT 20.603: DPT_BlinkingMode */
+  static encodeDpt20603(data: EnumeratedInput<20603>): Buffer {
+    return this.encodeEnumeration(20603, data);
+  }
+
+  /** DPT 20.604: DPT_LightControlMode */
+  static encodeDpt20604(data: EnumeratedInput<20604>): Buffer {
+    return this.encodeEnumeration(20604, data);
+  }
+
+  /** DPT 20.605: DPT_SwitchPBModel */
+  static encodeDpt20605(data: EnumeratedInput<20605>): Buffer {
+    return this.encodeEnumeration(20605, data);
+  }
+
+  /** DPT 20.606: DPT_PBAction */
+  static encodeDpt20606(data: EnumeratedInput<20606>): Buffer {
+    return this.encodeEnumeration(20606, data);
+  }
+
+  /** DPT 20.607: DPT_DimmPBModel */
+  static encodeDpt20607(data: EnumeratedInput<20607>): Buffer {
+    return this.encodeEnumeration(20607, data);
+  }
+
+  /** DPT 20.608: DPT_SwitchOnMode */
+  static encodeDpt20608(data: EnumeratedInput<20608>): Buffer {
+    return this.encodeEnumeration(20608, data);
+  }
+
+  /** DPT 20.609: DPT_LoadTypeSet */
+  static encodeDpt20609(data: EnumeratedInput<20609>): Buffer {
+    return this.encodeEnumeration(20609, data);
+  }
+
+  /** DPT 20.610: DPT_LoadTypeDetected */
+  static encodeDpt20610(data: EnumeratedInput<20610>): Buffer {
+    return this.encodeEnumeration(20610, data);
+  }
+
+  /** DPT 20.611: DPT_Converter_Test_Control */
+  static encodeDpt20611(data: EnumeratedInput<20611>): Buffer {
+    return this.encodeEnumeration(20611, data);
+  }
+
+  /** DPT 20.612: DPT_Converter_Control */
+  static encodeDpt20612(data: EnumeratedInput<20612>): Buffer {
+    return this.encodeEnumeration(20612, data);
+  }
+
+  /** DPT 20.613: DPT_Converter_Data_Request */
+  static encodeDpt20613(data: EnumeratedInput<20613>): Buffer {
+    return this.encodeEnumeration(20613, data);
+  }
+
+  /** DPT 20.801: DPT_SABExceptBehaviour */
+  static encodeDpt20801(data: EnumeratedInput<20801>): Buffer {
+    return this.encodeEnumeration(20801, data);
+  }
+
+  /** DPT 20.802: DPT_SABBehaviour_Lock_Unlock */
+  static encodeDpt20802(data: EnumeratedInput<20802>): Buffer {
+    return this.encodeEnumeration(20802, data);
+  }
+
+  /** DPT 20.803: DPT_SSSBMode */
+  static encodeDpt20803(data: EnumeratedInput<20803>): Buffer {
+    return this.encodeEnumeration(20803, data);
+  }
+
+  /** DPT 20.804: DPT_BlindsControlMode */
+  static encodeDpt20804(data: EnumeratedInput<20804>): Buffer {
+    return this.encodeEnumeration(20804, data);
+  }
+
+  /** DPT 20.1000: DPT_CommMode */
+  static encodeDpt201000(data: EnumeratedInput<201000>): Buffer {
+    return this.encodeEnumeration(201000, data);
+  }
+
+  /** DPT 20.1001: DPT_AddInfoTypes */
+  static encodeDpt201001(data: EnumeratedInput<201001>): Buffer {
+    return this.encodeEnumeration(201001, data);
+  }
+
+  /** DPT 20.1002: DPT_RF_ModeSelect */
+  static encodeDpt201002(data: EnumeratedInput<201002>): Buffer {
+    return this.encodeEnumeration(201002, data);
+  }
+
+  /** DPT 20.1003: DPT_RF_FilterSelect */
+  static encodeDpt201003(data: EnumeratedInput<201003>): Buffer {
+    return this.encodeEnumeration(201003, data);
+  }
+
+  /** DPT 20.1004: DPT_Medium */
+  static encodeDpt201004(data: EnumeratedInput<201004>): Buffer {
+    return this.encodeEnumeration(201004, data);
+  }
+
+  /** DPT 20.1005: DPT_PB_Function */
+  static encodeDpt201005(data: EnumeratedInput<201005>): Buffer {
+    return this.encodeEnumeration(201005, data);
+  }
+
+  /** DPT 20.1200: DPT_MBus_BreakerValve_State */
+  static encodeDpt201200(data: EnumeratedInput<201200>): Buffer {
+    return this.encodeEnumeration(201200, data);
+  }
+
+  /** DPT 20.1202: DPT_Gas_Measurement_Condition */
+  static encodeDpt201202(data: EnumeratedInput<201202>): Buffer {
+    return this.encodeEnumeration(201202, data);
+  }
+
+  /** DPT 20.1203: DPT_Breaker_Status */
+  static encodeDpt201203(data: EnumeratedInput<201203>): Buffer {
+    return this.encodeEnumeration(201203, data);
+  }
+
+  /** DPT 20.1204: DPT_Euridis_Communication_Interface_Status */
+  static encodeDpt201204(data: EnumeratedInput<201204>): Buffer {
+    return this.encodeEnumeration(201204, data);
+  }
+
+  /** DPT 20.1205: DPT_PLC_Status */
+  static encodeDpt201205(data: EnumeratedInput<201205>): Buffer {
+    return this.encodeEnumeration(201205, data);
+  }
+
+  /** DPT 20.1206: DPT_Peak_Event_Notice */
+  static encodeDpt201206(data: EnumeratedInput<201206>): Buffer {
+    return this.encodeEnumeration(201206, data);
+  }
+
+  /** DPT 20.1207: DPT_Peak_Event */
+  static encodeDpt201207(data: EnumeratedInput<201207>): Buffer {
+    return this.encodeEnumeration(201207, data);
+  }
+
+  /** DPT 20.1208: DPT_TIC_Type */
+  static encodeDpt201208(data: EnumeratedInput<201208>): Buffer {
+    return this.encodeEnumeration(201208, data);
+  }
+
+  /** DPT 20.1209: DPT_Type_TIC_Channel */
+  static encodeDpt201209(data: EnumeratedInput<201209>): Buffer {
+    return this.encodeEnumeration(201209, data);
+  }
+
+  /** DPT 21.001: DPT_StatusGen */
+  static encodeDpt21001(data: DPT21001): Buffer {
+    return this.encodeLayout(21001, data);
+  }
+
+  /** DPT 21.002: DPT_Device_Control */
+  static encodeDpt21002(data: DPT21002): Buffer {
+    return this.encodeLayout(21002, data);
+  }
+
+  /** DPT 21.100: DPT_ForceSign */
+  static encodeDpt21100(data: DPT21100): Buffer {
+    return this.encodeLayout(21100, data);
+  }
+
+  /** DPT 21.101: DPT_ForceSignCool */
+  static encodeDpt21101(data: DPT21101): Buffer {
+    return this.encodeLayout(21101, data);
+  }
+
+  /** DPT 21.102: DPT_StatusRHC */
+  static encodeDpt21102(data: DPT21102): Buffer {
+    return this.encodeLayout(21102, data);
+  }
+
+  /** DPT 21.103: DPT_StatusSDHWC */
+  static encodeDpt21103(data: DPT21103): Buffer {
+    return this.encodeLayout(21103, data);
+  }
+
+  /** DPT 21.104: DPT_FuelTypeSet */
+  static encodeDpt21104(data: DPT21104): Buffer {
+    return this.encodeLayout(21104, data);
+  }
+
+  /** DPT 21.105: DPT_StatusRCC */
+  static encodeDpt21105(data: DPT21105): Buffer {
+    return this.encodeLayout(21105, data);
+  }
+
+  /** DPT 21.106: DPT_StatusAHU */
+  static encodeDpt21106(data: DPT21106): Buffer {
+    return this.encodeLayout(21106, data);
+  }
+
+  /** DPT 21.601: DPT_LightActuatorErrorInfo */
+  static encodeDpt21601(data: DPT21601): Buffer {
+    return this.encodeLayout(21601, data);
+  }
+
+  /** DPT 21.1000: DPT_RF_ModeInfo */
+  static encodeDpt211000(data: DPT211000): Buffer {
+    return this.encodeLayout(211000, data);
+  }
+
+  /** DPT 21.1001: DPT_RF_FilterInfo */
+  static encodeDpt211001(data: DPT211001): Buffer {
+    return this.encodeLayout(211001, data);
+  }
+
+  /** DPT 21.1002: DPT_Security_Report */
+  static encodeDpt211002(data: DPT211002): Buffer {
+    return this.encodeLayout(211002, data);
+  }
+
+  /** DPT 21.1010: DPT_Channel_Activation_8 */
+  static encodeDpt211010(data: DPTChannelActivation): Buffer {
+    return this.encodeLayout(211010, data);
+  }
+
+  /** DPT 21.1200: DPT_VirtualDryContact */
+  static encodeDpt211200(data: DPT211200): Buffer {
+    return this.encodeLayout(211200, data);
+  }
+
+  /** DPT 21.1201: DPT_Phases_Status */
+  static encodeDpt211201(data: DPT211201): Buffer {
+    return this.encodeLayout(211201, data);
+  }
+
+  /** DPT 22.100: DPT_StatusDHWC */
+  static encodeDpt22100(data: DPT22100): Buffer {
+    return this.encodeLayout(22100, data);
+  }
+
+  /** DPT 22.101: DPT_StatusRHCC */
+  static encodeDpt22101(data: DPT22101): Buffer {
+    return this.encodeLayout(22101, data);
+  }
+
+  /** DPT 22.1000: DPT_Media */
+  static encodeDpt221000(data: DPT221000): Buffer {
+    return this.encodeLayout(221000, data);
+  }
+
+  /** DPT 22.1010: DPT_Channel_Activation_16 */
+  static encodeDpt221010(data: DPTChannelActivation): Buffer {
+    return this.encodeLayout(221010, data);
+  }
+
+  /** DPT 23.001: DPT_OnOff_Action */
+  static encodeDpt23001(data: EnumeratedInput<23001>): Buffer {
+    return this.encodeEnumeration(23001, data);
+  }
+
+  /** DPT 23.002: DPT_Alarm_Reaction */
+  static encodeDpt23002(data: EnumeratedInput<23002>): Buffer {
+    return this.encodeEnumeration(23002, data);
+  }
+
+  /** DPT 23.003: DPT_UpDown_Action */
+  static encodeDpt23003(data: EnumeratedInput<23003>): Buffer {
+    return this.encodeEnumeration(23003, data);
+  }
+
+  /** DPT 23.102: DPT_HVAC_PB_Action */
+  static encodeDpt23102(data: EnumeratedInput<23102>): Buffer {
+    return this.encodeEnumeration(23102, data);
+  }
+
+  /**
+   * DPT 24.001: DPT_VarString_8859_1
+   * String of any length in ISO-8859-1. The terminating NUL character is added.
+   */
+  static encodeDpt24001(data: DPT28001): Buffer {
+    const { value } = this.validateDptData(24001, data);
+    return Buffer.from(`${value}\0`, "latin1");
+  }
+
+  /** DPT 25.1000: DPT_DoubleNibble */
+  static encodeDpt251000(data: DPT251000): Buffer {
+    return this.encodeLayout(251000, data);
+  }
+
+  /** DPT 26.001: DPT_SceneInfo */
+  static encodeDpt26001(data: DPT26001): Buffer {
+    return this.encodeLayout(26001, data);
+  }
+
   /**
    * Encodes DPT 27.001: DPT_CombinedInfoOnOff into 4 octets.
    */
   static encodeDpt27001({ mask, status }: DPT27001): Buffer {
     if (mask < 0 || mask > 0xffff) throw new Error("mask must be between 0 and 65535");
     if (status < 0 || status > 0xffff) throw new Error("status must be between 0 and 65535");
-    const encoded = (mask << 16) | (status & 0xffff);
+    // Con multiplicación: mask << 16 da un número negativo si mask >= 0x8000
+    const encoded = mask * 0x10000 + (status & 0xffff);
     const buffer = Buffer.alloc(4);
     buffer.writeUInt32BE(encoded, 0);
     return buffer;
@@ -1532,12 +2535,522 @@ export class KnxDataEncoder extends KNXData {
     return buffer;
   }
 
+  /** DPT 29.010: DPT_ActiveEnergy_V64 */
+  static encodeDpt29010(data: DPT29): Buffer {
+    return this.encodeDpt29(data);
+  }
+
+  /** DPT 29.011: DPT_ApparantEnergy_V64 */
+  static encodeDpt29011(data: DPT29): Buffer {
+    return this.encodeDpt29(data);
+  }
+
+  /** DPT 29.012: DPT_ReactiveEnergy_V64 */
+  static encodeDpt29012(data: DPT29): Buffer {
+    return this.encodeDpt29(data);
+  }
+
+  /** DPT 30.1010: DPT_Channel_Activation_24 */
+  static encodeDpt301010(data: DPTChannelActivation): Buffer {
+    return this.encodeLayout(301010, data);
+  }
+
+  /** DPT 31.101: DPT_PB_Action_HVAC_Extended */
+  static encodeDpt31101(data: EnumeratedInput<31101>): Buffer {
+    return this.encodeEnumeration(31101, data);
+  }
+
+  /** DPT 200.100: DPT_Heat/Cool_Z */
+  static encodeDpt200100(data: DPT200): Buffer {
+    return this.encodeLayout(200100, data);
+  }
+
+  /** DPT 200.101: DPT_BinaryValue_Z */
+  static encodeDpt200101(data: DPT200): Buffer {
+    return this.encodeLayout(200101, data);
+  }
+
+  /** DPT 201.100: DPT_HVACMode_Z */
+  static encodeDpt201100(data: DPT201): Buffer {
+    return this.encodeLayout(201100, data);
+  }
+
+  /** DPT 201.102: DPT_DHWMode_Z */
+  static encodeDpt201102(data: DPT201): Buffer {
+    return this.encodeLayout(201102, data);
+  }
+
+  /** DPT 201.104: DPT_HVACContrMode_Z */
+  static encodeDpt201104(data: DPT201): Buffer {
+    return this.encodeLayout(201104, data);
+  }
+
+  /** DPT 201.105: DPT_EnableH/Cstage_Z */
+  static encodeDpt201105(data: DPT201): Buffer {
+    return this.encodeLayout(201105, data);
+  }
+
+  /** DPT 201.107: DPT_BuildingMode_Z */
+  static encodeDpt201107(data: DPT201): Buffer {
+    return this.encodeLayout(201107, data);
+  }
+
+  /** DPT 201.108: DPT_OccMode_Z */
+  static encodeDpt201108(data: DPT201): Buffer {
+    return this.encodeLayout(201108, data);
+  }
+
+  /** DPT 201.109: DPT_HVACEmergMode_Z */
+  static encodeDpt201109(data: DPT201): Buffer {
+    return this.encodeLayout(201109, data);
+  }
+
+  /** DPT 202.001: DPT_RelValue_Z */
+  static encodeDpt202001(data: DPT202): Buffer {
+    return this.encodeLayout(202001, data);
+  }
+
+  /** DPT 202.002: DPT_UCountValue8_Z */
+  static encodeDpt202002(data: DPT202): Buffer {
+    return this.encodeLayout(202002, data);
+  }
+
+  /** DPT 203.002: DPT_TimePeriodMsec_Z */
+  static encodeDpt203002(data: DPT202): Buffer {
+    return this.encodeLayout(203002, data);
+  }
+
+  /** DPT 203.003: DPT_TimePeriod10Msec_Z */
+  static encodeDpt203003(data: DPT202): Buffer {
+    return this.encodeLayout(203003, data);
+  }
+
+  /** DPT 203.004: DPT_TimePeriod100Msec_Z */
+  static encodeDpt203004(data: DPT202): Buffer {
+    return this.encodeLayout(203004, data);
+  }
+
+  /** DPT 203.005: DPT_TimePeriodSec_Z */
+  static encodeDpt203005(data: DPT202): Buffer {
+    return this.encodeLayout(203005, data);
+  }
+
+  /** DPT 203.006: DPT_TimePeriodMin_Z */
+  static encodeDpt203006(data: DPT202): Buffer {
+    return this.encodeLayout(203006, data);
+  }
+
+  /** DPT 203.007: DPT_TimePeriodHrs_Z */
+  static encodeDpt203007(data: DPT202): Buffer {
+    return this.encodeLayout(203007, data);
+  }
+
+  /** DPT 203.011: DPT_UFlowRateLiter/h_Z */
+  static encodeDpt203011(data: DPT202): Buffer {
+    return this.encodeLayout(203011, data);
+  }
+
+  /** DPT 203.012: DPT_UCountValue16_Z */
+  static encodeDpt203012(data: DPT202): Buffer {
+    return this.encodeLayout(203012, data);
+  }
+
+  /** DPT 203.013: DPT_UElCurrentµA_Z */
+  static encodeDpt203013(data: DPT202): Buffer {
+    return this.encodeLayout(203013, data);
+  }
+
+  /** DPT 203.014: DPT_PowerKW_Z */
+  static encodeDpt203014(data: DPT202): Buffer {
+    return this.encodeLayout(203014, data);
+  }
+
+  /** DPT 203.015: DPT_AtmPressureAbs_Z */
+  static encodeDpt203015(data: DPT202): Buffer {
+    return this.encodeLayout(203015, data);
+  }
+
+  /** DPT 203.017: DPT_PercentU16_Z */
+  static encodeDpt203017(data: DPT202): Buffer {
+    return this.encodeLayout(203017, data);
+  }
+
+  /** DPT 203.100: DPT_HVACAirQual_Z */
+  static encodeDpt203100(data: DPT202): Buffer {
+    return this.encodeLayout(203100, data);
+  }
+
+  /** DPT 203.101: DPT_WindSpeed_Z */
+  static encodeDpt203101(data: DPT202): Buffer {
+    return this.encodeLayout(203101, data);
+  }
+
+  /** DPT 203.102: DPT_SunIntensity_Z */
+  static encodeDpt203102(data: DPT202): Buffer {
+    return this.encodeLayout(203102, data);
+  }
+
+  /** DPT 203.104: DPT_HVACAirFlowAbs_Z */
+  static encodeDpt203104(data: DPT202): Buffer {
+    return this.encodeLayout(203104, data);
+  }
+
+  /** DPT 204.001: DPT_RelSignedValue_Z */
+  static encodeDpt204001(data: DPT202): Buffer {
+    return this.encodeLayout(204001, data);
+  }
+
+  /** DPT 205.002: DPT_DeltaTimeMsec_Z */
+  static encodeDpt205002(data: DPT202): Buffer {
+    return this.encodeLayout(205002, data);
+  }
+
+  /** DPT 205.003: DPT_DeltaTime10Msec_Z */
+  static encodeDpt205003(data: DPT202): Buffer {
+    return this.encodeLayout(205003, data);
+  }
+
+  /** DPT 205.004: DPT_DeltaTime100Msec_Z */
+  static encodeDpt205004(data: DPT202): Buffer {
+    return this.encodeLayout(205004, data);
+  }
+
+  /** DPT 205.005: DPT_DeltaTimeSec_Z */
+  static encodeDpt205005(data: DPT202): Buffer {
+    return this.encodeLayout(205005, data);
+  }
+
+  /** DPT 205.006: DPT_DeltaTimeMin_Z */
+  static encodeDpt205006(data: DPT202): Buffer {
+    return this.encodeLayout(205006, data);
+  }
+
+  /** DPT 205.007: DPT_DeltaTimeHrs_Z */
+  static encodeDpt205007(data: DPT202): Buffer {
+    return this.encodeLayout(205007, data);
+  }
+
+  /** DPT 205.017: DPT_Percent_V16_Z */
+  static encodeDpt205017(data: DPT202): Buffer {
+    return this.encodeLayout(205017, data);
+  }
+
+  /** DPT 205.100: DPT_TempHVACAbs_Z */
+  static encodeDpt205100(data: DPT202): Buffer {
+    return this.encodeLayout(205100, data);
+  }
+
+  /** DPT 205.101: DPT_TempHVACRel_Z */
+  static encodeDpt205101(data: DPT202): Buffer {
+    return this.encodeLayout(205101, data);
+  }
+
+  /** DPT 205.102: DPT_HVACAirFlowRel_Z */
+  static encodeDpt205102(data: DPT202): Buffer {
+    return this.encodeLayout(205102, data);
+  }
+
+  /** DPT 205.103: DPT_HVACAirQualRel_Z */
+  static encodeDpt205103(data: DPT202): Buffer {
+    return this.encodeLayout(205103, data);
+  }
+
+  /** DPT 206.100: DPT_HVACModeNext */
+  static encodeDpt206100(data: DPT206): Buffer {
+    return this.encodeLayout(206100, data);
+  }
+
+  /** DPT 206.102: DPT_DHWModeNext */
+  static encodeDpt206102(data: DPT206): Buffer {
+    return this.encodeLayout(206102, data);
+  }
+
+  /** DPT 206.104: DPT_OccModeNext */
+  static encodeDpt206104(data: DPT206): Buffer {
+    return this.encodeLayout(206104, data);
+  }
+
+  /** DPT 206.105: DPT_BuildingModeNext */
+  static encodeDpt206105(data: DPT206): Buffer {
+    return this.encodeLayout(206105, data);
+  }
+
+  /** DPT 207.100: DPT_StatusBUC */
+  static encodeDpt207100(data: DPT207100): Buffer {
+    return this.encodeLayout(207100, data);
+  }
+
+  /** DPT 207.101: DPT_LockSign */
+  static encodeDpt207101(data: DPT207101): Buffer {
+    return this.encodeLayout(207101, data);
+  }
+
+  /** DPT 207.102: DPT_ValueDemBOC */
+  static encodeDpt207102(data: DPT207102): Buffer {
+    return this.encodeLayout(207102, data);
+  }
+
+  /** DPT 207.104: DPT_ActPosDemAbs */
+  static encodeDpt207104(data: DPT207104): Buffer {
+    return this.encodeLayout(207104, data);
+  }
+
+  /** DPT 207.105: DPT_StatusAct */
+  static encodeDpt207105(data: DPT207105): Buffer {
+    return this.encodeLayout(207105, data);
+  }
+
+  /** DPT 207.600: DPT_StatusLightingActuator */
+  static encodeDpt207600(data: DPT207600): Buffer {
+    return this.encodeLayout(207600, data);
+  }
+
+  /** DPT 209.100: DPT_StatusHPM */
+  static encodeDpt209100(data: DPT209100): Buffer {
+    return this.encodeLayout(209100, data);
+  }
+
+  /** DPT 209.101: DPT_TempRoomDemAbs */
+  static encodeDpt209101(data: DPT209101): Buffer {
+    return this.encodeLayout(209101, data);
+  }
+
+  /** DPT 209.102: DPT_StatusCPM */
+  static encodeDpt209102(data: DPT209102): Buffer {
+    return this.encodeLayout(209102, data);
+  }
+
+  /** DPT 209.103: DPT_StatusWTC */
+  static encodeDpt209103(data: DPT209103): Buffer {
+    return this.encodeLayout(209103, data);
+  }
+
+  /** DPT 210.100: DPT_TempFlowWaterDemAbs */
+  static encodeDpt210100(data: DPT210100): Buffer {
+    return this.encodeLayout(210100, data);
+  }
+
+  /** DPT 211.100: DPT_EnergyDemWater */
+  static encodeDpt211100(data: DPT211100): Buffer {
+    return this.encodeLayout(211100, data);
+  }
+
+  /** DPT 212.100: DPT_TempRoomSetpSetShift[3] */
+  static encodeDpt212100(data: DPT212): Buffer {
+    return this.encodeLayout(212100, data);
+  }
+
+  /** DPT 212.101: DPT_TempRoomSetpSet[3] */
+  static encodeDpt212101(data: DPT212): Buffer {
+    return this.encodeLayout(212101, data);
+  }
+
+  /** DPT 213.100: DPT_TempRoomSetpSet[4] */
+  static encodeDpt213100(data: DPT213): Buffer {
+    return this.encodeLayout(213100, data);
+  }
+
+  /** DPT 213.101: DPT_TempDHWSetpSet[4] */
+  static encodeDpt213101(data: DPT213101): Buffer {
+    return this.encodeLayout(213101, data);
+  }
+
+  /** DPT 213.102: DPT_TempRoomSetpSetShift[4] */
+  static encodeDpt213102(data: DPT213): Buffer {
+    return this.encodeLayout(213102, data);
+  }
+
+  /** DPT 214.100: DPT_PowerFlowWaterDemHPM */
+  static encodeDpt214100(data: DPT214100): Buffer {
+    return this.encodeLayout(214100, data);
+  }
+
+  /** DPT 214.101: DPT_PowerFlowWaterDemCPM */
+  static encodeDpt214101(data: DPT214101): Buffer {
+    return this.encodeLayout(214101, data);
+  }
+
+  /** DPT 215.100: DPT_StatusBOC */
+  static encodeDpt215100(data: DPT215100): Buffer {
+    return this.encodeLayout(215100, data);
+  }
+
+  /** DPT 215.101: DPT_StatusCC */
+  static encodeDpt215101(data: DPT215101): Buffer {
+    return this.encodeLayout(215101, data);
+  }
+
+  /** DPT 216.100: DPT_SpecHeatProd */
+  static encodeDpt216100(data: DPT216100): Buffer {
+    return this.encodeLayout(216100, data);
+  }
+
+  /** DPT 217.001: DPT_Version */
+  static encodeDpt217001(data: DPT217001): Buffer {
+    return this.encodeLayout(217001, data);
+  }
+
+  /** DPT 218.001: DPT_VolumeLiter_Z */
+  static encodeDpt218001(data: DPT202): Buffer {
+    return this.encodeLayout(218001, data);
+  }
+
+  /** DPT 218.002: DPT_FlowRate_m3/h_Z */
+  static encodeDpt218002(data: DPT202): Buffer {
+    return this.encodeLayout(218002, data);
+  }
+
+  /** DPT 219.001: DPT_AlarmInfo */
+  static encodeDpt219001(data: DPT219001): Buffer {
+    return this.encodeLayout(219001, data);
+  }
+
+  /** DPT 220.100: DPT_TempHVACAbsNext */
+  static encodeDpt220100(data: DPT220100): Buffer {
+    return this.encodeLayout(220100, data);
+  }
+
+  /** DPT 221.001: DPT_SerNum */
+  static encodeDpt221001(data: DPT221001): Buffer {
+    return this.encodeLayout(221001, data);
+  }
+
+  /** DPT 222.100: DPT_TempRoomSetpSetF16[3] */
+  static encodeDpt222100(data: DPT222): Buffer {
+    return this.encodeLayout(222100, data);
+  }
+
+  /** DPT 222.101: DPT_TempRoomSetpSetShiftF16[3] */
+  static encodeDpt222101(data: DPT222): Buffer {
+    return this.encodeLayout(222101, data);
+  }
+
+  /** DPT 223.100: DPT_EnergyDemAir */
+  static encodeDpt223100(data: DPT223100): Buffer {
+    return this.encodeLayout(223100, data);
+  }
+
+  /** DPT 224.100: DPT_TempSupplyAirSetpSet */
+  static encodeDpt224100(data: DPT224100): Buffer {
+    return this.encodeLayout(224100, data);
+  }
+
+  /** DPT 225.001: DPT_ScalingSpeed */
+  static encodeDpt225001(data: DPT225001): Buffer {
+    return this.encodeLayout(225001, data);
+  }
+
+  /** DPT 225.002: DPT_Scaling_Step_Time */
+  static encodeDpt225002(data: DPT225002): Buffer {
+    return this.encodeLayout(225002, data);
+  }
+
+  /** DPT 225.003: DPT_TariffNext */
+  static encodeDpt225003(data: DPT225003): Buffer {
+    return this.encodeLayout(225003, data);
+  }
+
+  /** DPT 229.001: DPT_MeteringValue */
+  static encodeDpt229001(data: DPT229001): Buffer {
+    return this.encodeLayout(229001, data);
+  }
+
+  /** DPT 230.1000: DPT_MBus_Address */
+  static encodeDpt2301000(data: DPT2301000): Buffer {
+    return this.encodeLayout(2301000, data);
+  }
+
+  /**
+   * DPT 231.001: DPT_Locale_ASCII
+   * Language (see DPT 234.001) and region (see DPT 234.002).
+   */
+  static encodeDpt231001(data: DPT231001): Buffer {
+    const { language, region } = this.validateDptData(231001, data);
+    return Buffer.concat([this.encodeDpt234001(language), this.encodeDpt234002(region)]);
+  }
+
+  /**
+   * DPT 232.600: DPT_Colour_RGB
+   */
+  static encodeDpt232600(data: DPT232600): Buffer {
+    const { R, G, B } = this.validateDptData(232600, data);
+    return Buffer.from([R, G, B]);
+  }
+
+  /**
+   * DPT 234.001: DPT_LanguageCodeAlpha2_ASCII
+   * ISO 639-1 language code. It is always sent in lower case.
+   */
+  static encodeDpt234001(data: DPT234001): Buffer {
+    const { value } = this.validateDptData(234001, data);
+    return Buffer.from(value.toLowerCase(), "latin1");
+  }
+
+  /**
+   * DPT 234.002: DPT_RegionCodeAlpha2_ASCII
+   * ISO 3166-1 region code, or "ZZ" if there is no region. It is always sent in upper case.
+   */
+  static encodeDpt234002(data: DPT234001): Buffer {
+    const { value } = this.validateDptData(234002, data);
+    return Buffer.from(value.toUpperCase(), "latin1");
+  }
+
+  /** DPT 235.001: DPT_Tariff_ActiveEnergy */
+  static encodeDpt235001(data: DPT235001): Buffer {
+    return this.encodeLayout(235001, data);
+  }
+
+  /** DPT 236.001: DPT_Prioritised_Mode_Control */
+  static encodeDpt236001(data: DPT236001): Buffer {
+    return this.encodeLayout(236001, data);
+  }
+
+  /** DPT 237.600: DPT_DALI_Control_Gear_Diagnostic */
+  static encodeDpt237600(data: DPT237600): Buffer {
+    return this.encodeLayout(237600, data);
+  }
+
+  /** DPT 238.001: DPT_SceneConfig */
+  static encodeDpt238001(data: DPT238001): Buffer {
+    return this.encodeLayout(238001, data);
+  }
+
   static encodeDpt238600({ BF, LF, Addr }: DPT238600): Buffer {
     if (BF !== 0 && BF !== 1) throw new Error("BF must be 0 or 1");
     if (LF !== 0 && LF !== 1) throw new Error("LF must be 0 or 1");
     if (Addr < 0 || Addr > 63) throw new Error("Addr must be between 0 and 63");
     const byte = (BF << 7) | (LF << 6) | (Addr & 0x3f);
     return Buffer.from([byte]);
+  }
+
+  /** DPT 239.001: DPT_FlaggedScaling */
+  static encodeDpt239001(data: DPT239001): Buffer {
+    return this.encodeLayout(239001, data);
+  }
+
+  /** DPT 240.800: DPT_CombinedPosition */
+  static encodeDpt240800(data: DPT240800): Buffer {
+    return this.encodeLayout(240800, data);
+  }
+
+  /** DPT 241.800: DPT_StatusSAB */
+  static encodeDpt241800(data: DPT241800): Buffer {
+    return this.encodeLayout(241800, data);
+  }
+
+  /** DPT 242.600: DPT_Colour_xyY */
+  static encodeDpt242600(data: DPT242600): Buffer {
+    return this.encodeLayout(242600, data);
+  }
+
+  /** DPT 243.600: DPT_Colour_Transition_xyY */
+  static encodeDpt243600(data: DPT243600): Buffer {
+    return this.encodeLayout(243600, data);
+  }
+
+  /** DPT 244.600: DPT_Converter_Status */
+  static encodeDpt244600(data: DPT244600): Buffer {
+    return this.encodeLayout(244600, data);
   }
 
   /**
@@ -1573,6 +3086,26 @@ export class KnxDataEncoder extends KNXData {
     return buffer;
   }
 
+  /** DPT 246.600: DPT_Battery_Info */
+  static encodeDpt246600(data: DPT246600): Buffer {
+    return this.encodeLayout(246600, data);
+  }
+
+  /** DPT 247.600: DPT_Converter_Test_Info */
+  static encodeDpt247600(data: DPT247600): Buffer {
+    return this.encodeLayout(247600, data);
+  }
+
+  /** DPT 248.600: DPT_Converter_Info_Fix */
+  static encodeDpt248600(data: DPT248600): Buffer {
+    return this.encodeLayout(248600, data);
+  }
+
+  /** DPT 249.600: DPT_Brightness_Colour_Temperature_Transition */
+  static encodeDpt249600(data: DPT249600): Buffer {
+    return this.encodeLayout(249600, data);
+  }
+
   /**
    * Encodes DPT 250600: DPT_Brightness_Colour_Temperature_Control into 3 octets.
    */
@@ -1602,5 +3135,239 @@ export class KnxDataEncoder extends KNXData {
     buffer[4] = 0x00;
     buffer[5] = ((mR & 1) << 3) | ((mG & 1) << 2) | ((mB & 1) << 1) | (mW & 1);
     return buffer;
+  }
+
+  /** DPT 252.600: DPT_Relative_Control_RGBW */
+  static encodeDpt252600(data: DPT252600): Buffer {
+    return this.encodeLayout(252600, data);
+  }
+
+  /** DPT 253.600: DPT_Relative_Control_xyY */
+  static encodeDpt253600(data: DPT253600): Buffer {
+    return this.encodeLayout(253600, data);
+  }
+
+  /** DPT 254.600: DPT_Relative_Control_RGB */
+  static encodeDpt254600(data: DPT254600): Buffer {
+    return this.encodeLayout(254600, data);
+  }
+
+  /** DPT 255.001: DPT_GeographicalLocation */
+  static encodeDpt255001(data: DPT255001): Buffer {
+    return this.encodeLayout(255001, data);
+  }
+
+  /** DPT 256.001: DPT_DateTime_Period */
+  static encodeDpt256001(data: DPT256001): Buffer {
+    return this.encodeLayout(256001, data);
+  }
+
+  /** DPT 257.1200: DPT_Value_Electric_Current_3 */
+  static encodeDpt2571200(data: DPT257): Buffer {
+    return this.encodeLayout(2571200, data);
+  }
+
+  /** DPT 257.1201: DPT_Value_Electric_Potential_3 */
+  static encodeDpt2571201(data: DPT257): Buffer {
+    return this.encodeLayout(2571201, data);
+  }
+
+  /** DPT 257.1202: DPT_Value_ApparentPower_3 */
+  static encodeDpt2571202(data: DPT257): Buffer {
+    return this.encodeLayout(2571202, data);
+  }
+
+  /** DPT 265.001: DPT_DateTime_Switch */
+  static encodeDpt265001(data: DPT265): Buffer {
+    return this.encodeLayout(265001, data);
+  }
+
+  /** DPT 265.005: DPT_DateTime_Alarm */
+  static encodeDpt265005(data: DPT265): Buffer {
+    return this.encodeLayout(265005, data);
+  }
+
+  /** DPT 265.009: DPT_DateTime_OpenClose */
+  static encodeDpt265009(data: DPT265): Buffer {
+    return this.encodeLayout(265009, data);
+  }
+
+  /** DPT 265.011: DPT_DateTime_State */
+  static encodeDpt265011(data: DPT265): Buffer {
+    return this.encodeLayout(265011, data);
+  }
+
+  /** DPT 265.012: DPT_DateTime_Invert */
+  static encodeDpt265012(data: DPT265): Buffer {
+    return this.encodeLayout(265012, data);
+  }
+
+  /** DPT 265.1200: DPT_DateTime_ConsumerProducer */
+  static encodeDpt2651200(data: DPT265): Buffer {
+    return this.encodeLayout(2651200, data);
+  }
+
+  /** DPT 265.1201: DPT_DateTime_EnergyDirection */
+  static encodeDpt2651201(data: DPT265): Buffer {
+    return this.encodeLayout(2651201, data);
+  }
+
+  /** DPT 266.027: DPT_DateTime_Value_Electric_Potential */
+  static encodeDpt266027(data: DPT266): Buffer {
+    return this.encodeLayout(266027, data);
+  }
+
+  /** DPT 266.056: DPT_DateTime_Value_Power */
+  static encodeDpt266056(data: DPT266): Buffer {
+    return this.encodeLayout(266056, data);
+  }
+
+  /** DPT 266.080: DPT_DateTime_Value_ApparentPower */
+  static encodeDpt266080(data: DPT266): Buffer {
+    return this.encodeLayout(266080, data);
+  }
+
+  /**
+   * DPT 267.001: DPT_DateTime_UTF-8
+   * Date and time followed by a text in UTF-8. The terminating NUL character is added.
+   */
+  static encodeDpt267001(data: DPT267001): Buffer {
+    const { dateTime, text } = this.validateDptData(267001, data);
+    return Buffer.concat([this.encodeDpt19001(dateTime), this.encodeDpt28001(text)]);
+  }
+
+  /** DPT 268.1203: DPT_DateTime_Breaker_Status */
+  static encodeDpt2681203(data: DPT268): Buffer {
+    return this.encodeLayout(2681203, data);
+  }
+
+  /** DPT 268.1204: DPT_DateTime_Euridis_Communication_Interface_Status */
+  static encodeDpt2681204(data: DPT268): Buffer {
+    return this.encodeLayout(2681204, data);
+  }
+
+  /** DPT 268.1205: DPT_DateTime_PLC_Status */
+  static encodeDpt2681205(data: DPT268): Buffer {
+    return this.encodeLayout(2681205, data);
+  }
+
+  /** DPT 268.1206: DPT_DateTime_Peak_Notice */
+  static encodeDpt2681206(data: DPT268): Buffer {
+    return this.encodeLayout(2681206, data);
+  }
+
+  /** DPT 269.1200: DPT_DateTime_Tariff_ActiveEnergy */
+  static encodeDpt2691200(data: DPT2691200): Buffer {
+    return this.encodeLayout(2691200, data);
+  }
+
+  /** DPT 270.1200: DPT_DateTime_Value_Electric_Current_3 */
+  static encodeDpt2701200(data: DPT270): Buffer {
+    return this.encodeLayout(2701200, data);
+  }
+
+  /** DPT 270.1201: DPT_DateTime_Value_Electric_Potential_3 */
+  static encodeDpt2701201(data: DPT270): Buffer {
+    return this.encodeLayout(2701201, data);
+  }
+
+  /** DPT 270.1202: DPT_DateTime_Value_ApparentPower_3 */
+  static encodeDpt2701202(data: DPT270): Buffer {
+    return this.encodeLayout(2701202, data);
+  }
+
+  /** DPT 271.1200: DPT_TariffDayProfile */
+  static encodeDpt2711200(data: DPT2711200): Buffer {
+    return this.encodeLayout(2711200, data);
+  }
+
+  /** DPT 272.600: DPT_Converter_Info */
+  static encodeDpt272600(data: DPT272600): Buffer {
+    return this.encodeLayout(272600, data);
+  }
+
+  /** DPT 273.001: DPT_Forecast_Temperature */
+  static encodeDpt273001(data: DPT273): Buffer {
+    return this.encodeLayout(273001, data);
+  }
+
+  /** DPT 273.002: DPT_Forecast_WindSpeed */
+  static encodeDpt273002(data: DPT273): Buffer {
+    return this.encodeLayout(273002, data);
+  }
+
+  /** DPT 273.003: DPT_Forecast_RelativeHumidity */
+  static encodeDpt273003(data: DPT273): Buffer {
+    return this.encodeLayout(273003, data);
+  }
+
+  /** DPT 273.004: DPT_Forecast_AbsoluteHumidity */
+  static encodeDpt273004(data: DPT273): Buffer {
+    return this.encodeLayout(273004, data);
+  }
+
+  /** DPT 273.005: DPT_Forecast_CO2 */
+  static encodeDpt273005(data: DPT273): Buffer {
+    return this.encodeLayout(273005, data);
+  }
+
+  /** DPT 273.006: DPT_Forecast_AirPollutants */
+  static encodeDpt273006(data: DPT273): Buffer {
+    return this.encodeLayout(273006, data);
+  }
+
+  /** DPT 273.007: DPT_Forecast_SunIntensity */
+  static encodeDpt273007(data: DPT273): Buffer {
+    return this.encodeLayout(273007, data);
+  }
+
+  /** DPT 274.001: DPT_Forecast_Wind_Direction */
+  static encodeDpt274001(data: DPT274001): Buffer {
+    return this.encodeLayout(274001, data);
+  }
+
+  /** DPT 276.1200: DPT_ERL_Status */
+  static encodeDpt2761200(data: DPT2761200): Buffer {
+    return this.encodeLayout(2761200, data);
+  }
+
+  /** DPT 277.1200: DPT_4_EnergyRegisters */
+  static encodeDpt2771200(data: DPT277): Buffer {
+    return this.encodeLayout(2771200, data);
+  }
+
+  /** DPT 278.1200: DPT_5_EnergyRegisters */
+  static encodeDpt2781200(data: DPT277): Buffer {
+    return this.encodeLayout(2781200, data);
+  }
+
+  /** DPT 279.1200: DPT_6_EnergyRegisters */
+  static encodeDpt2791200(data: DPT277): Buffer {
+    return this.encodeLayout(2791200, data);
+  }
+
+  /** DPT 280.1200: DPT_11_EnergyRegisters */
+  static encodeDpt2801200(data: DPT277): Buffer {
+    return this.encodeLayout(2801200, data);
+  }
+
+  /** DPT 281.1200: DPT_DateTime_4_EnergyRegisters */
+  static encodeDpt2811200(data: DPT281): Buffer {
+    return this.encodeLayout(2811200, data);
+  }
+
+  /** DPT 282.1200: DPT_DateTime_5_EnergyRegisters */
+  static encodeDpt2821200(data: DPT281): Buffer {
+    return this.encodeLayout(2821200, data);
+  }
+
+  /** DPT 283.1200: DPT_DateTime_6_EnergyRegisters */
+  static encodeDpt2831200(data: DPT281): Buffer {
+    return this.encodeLayout(2831200, data);
+  }
+
+  /** DPT 284.1200: DPT_DateTime_11_EnergyRegisters */
+  static encodeDpt2841200(data: DPT281): Buffer {
+    return this.encodeLayout(2841200, data);
   }
 }

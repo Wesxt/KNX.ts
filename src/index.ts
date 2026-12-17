@@ -1,5 +1,14 @@
 export { KnxDataDecode } from "./core/data/KNXDataDecode";
 export { KnxDataEncoder } from "./core/data/KNXDataEncode";
+export type { DptEnumeration } from "./core/data/KNXDataEnumerations";
+export type {
+  DecodedEnumeration,
+  EnumeratedDptNumber,
+  EnumeratedInput,
+  EnumerationCode,
+  EnumerationTable,
+  EnumerationText,
+} from "./@types/types/Enumerations";
 export { KNXnetIPServer, KNXServerState, KNXServerEvent } from "./connection/KNXnetIPServer";
 export { KNXTunneling, KNXTunnelingState, KNXTunnelingEvent } from "./connection/KNXTunneling";
 export * from "./connection/Router";
