@@ -104,6 +104,7 @@ export enum KNXUSBState {
   DISCONNECTED = "DISCONNECTED",
   CONNECTING = "CONNECTING",
   CONNECTED = "CONNECTED",
+  RECONNECTING = "RECONNECTING",
   FAULTED = "FAULTED",
 }
 
@@ -114,6 +115,9 @@ export enum KNXUSBEvent {
   START = "START",
   STOP = "STOP",
   CONNECTED = "CONNECTED",
+  CONNECTION_LOST = "CONNECTION_LOST",
+  RETRY = "RETRY",
+  FAIL_FATAL = "FAIL_FATAL",
   ERROR = "ERROR",
 }
 
@@ -128,6 +132,9 @@ export class KNXUSBConnection extends KNXService<KNXUSBOptions> {
   private rxExpectedSeq: number = 0;
   private pendingPropReads: Map<string, (data: Buffer | null) => void> = new Map();
   private pendingPropWrites: Map<string, (result: { ok: boolean; errorCode?: number }) => void> = new Map();
+  private reconnectAttempts: number = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private lastError: Error | null = null;
 
   /**
    * Hardware Individual Address read from the KNX USB interface via Local Device Management
@@ -181,10 +188,19 @@ export class KNXUSBConnection extends KNXService<KNXUSBOptions> {
         },
         [KNXUSBState.CONNECTING]: {
           [KNXUSBEvent.CONNECTED]: KNXUSBState.CONNECTED,
+          [KNXUSBEvent.CONNECTION_LOST]: KNXUSBState.RECONNECTING,
           [KNXUSBEvent.ERROR]: KNXUSBState.FAULTED,
           [KNXUSBEvent.STOP]: KNXUSBState.DISCONNECTED,
         },
         [KNXUSBState.CONNECTED]: {
+          [KNXUSBEvent.CONNECTION_LOST]: KNXUSBState.RECONNECTING,
+          [KNXUSBEvent.ERROR]: KNXUSBState.FAULTED,
+          [KNXUSBEvent.STOP]: KNXUSBState.DISCONNECTED,
+        },
+        [KNXUSBState.RECONNECTING]: {
+          [KNXUSBEvent.CONNECTED]: KNXUSBState.CONNECTED,
+          [KNXUSBEvent.RETRY]: KNXUSBState.RECONNECTING,
+          [KNXUSBEvent.FAIL_FATAL]: KNXUSBState.FAULTED,
           [KNXUSBEvent.ERROR]: KNXUSBState.FAULTED,
           [KNXUSBEvent.STOP]: KNXUSBState.DISCONNECTED,
         },
@@ -233,12 +249,22 @@ export class KNXUSBConnection extends KNXService<KNXUSBOptions> {
       this.once("connected", onConnected);
       this.once("error", onError);
 
-      this.fsm.transition(KNXUSBEvent.START);
+      if (this.fsm.state !== KNXUSBState.RECONNECTING && this.fsm.state !== KNXUSBState.CONNECTING) {
+        this.fsm.transition(KNXUSBEvent.START);
+      }
     });
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
   }
 
   private async performConnect(): Promise<void> {
     try {
+      this.closeDevice();
       const options = this.options;
       let devicePath = options.path;
       let matchedHidDevice: hid.Device | undefined;
@@ -304,20 +330,77 @@ export class KNXUSBConnection extends KNXService<KNXUSBOptions> {
       this.busConnected = false;
 
       await this.initializeDevice();
+      if (this.fsm.state === KNXUSBState.DISCONNECTED) {
+        this.closeDevice();
+        return;
+      }
+      this.lastError = null;
       this.fsm.transition(KNXUSBEvent.CONNECTED);
     } catch (err: any) {
+      const error = err instanceof Error ? err : new Error(String(err));
       if (process.platform === "win32" && this.interfaceInfo?.requiresKnxUsbFix) {
         this.logger.warn(
           `Connection failed on Windows for legacy KNX USB interface ${this.interfaceInfo.vendorIdHex}:${this.interfaceInfo.productIdHex} (RequiresKnxUsbFix=true). Install the official ETS KNX USB Fix, disable USB Selective Suspend, or try a USB 2.0 port.`,
         );
       }
-      this.logger.error("Failed to connect to KNX USB: " + err);
-      this.fsm.transition(KNXUSBEvent.ERROR);
-      throw err;
+      this.logger.error("Failed to connect to KNX USB: " + error.message);
+      this.closeDevice();
+      if (this.fsm.state === KNXUSBState.DISCONNECTED) {
+        return;
+      }
+      this.handleRecoverableOrFatalError(error);
     }
   }
 
+  private handleRecoverableOrFatalError(error: Error): void {
+    this.lastError = error;
+    if (this.options.autoReconnect === true) {
+      if (this.fsm.state === KNXUSBState.RECONNECTING) {
+        this.fsm.transition(KNXUSBEvent.RETRY);
+      } else {
+        this.fsm.transition(KNXUSBEvent.CONNECTION_LOST);
+      }
+      return;
+    }
+    this.fsm.transition(KNXUSBEvent.ERROR);
+    this.emit("error", error);
+  }
+
+  private scheduleReconnection(): void {
+    this.clearReconnectTimer();
+    const configuredMax = this.options.maxReconnectAttempts ?? 10;
+    const unlimited = configuredMax <= 0 || !Number.isFinite(configuredMax);
+    const delay = this.options.reconnectDelay ?? 5000;
+
+    if (!unlimited && this.reconnectAttempts >= configuredMax) {
+      this.fsm.transition(KNXUSBEvent.FAIL_FATAL);
+      const suffix = this.lastError ? `: ${this.lastError.message}` : "";
+      this.emit(
+        "error",
+        new Error(`KNX USB connection faulted: Max reconnection attempts (${configuredMax}) exceeded${suffix}`),
+      );
+      return;
+    }
+
+    this.reconnectAttempts++;
+    const attemptLabel = unlimited ? `#${this.reconnectAttempts}` : `#${this.reconnectAttempts}/${configuredMax}`;
+    this.logger.warn(`FSM Reconnection: scheduling KNX USB attempt ${attemptLabel} in ${delay}ms...`);
+    this.emit("reconnecting", {
+      attempt: this.reconnectAttempts,
+      maxAttempts: unlimited ? Infinity : configuredMax,
+      delay,
+      error: this.lastError,
+    });
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.fsm.state !== KNXUSBState.RECONNECTING) return;
+      void this.performConnect();
+    }, delay);
+  }
+
   disconnect(): void {
+    this.clearReconnectTimer();
     this.fsm.transition(KNXUSBEvent.STOP);
   }
 
@@ -349,19 +432,29 @@ export class KNXUSBConnection extends KNXService<KNXUSBOptions> {
 
     switch (newState) {
       case KNXUSBState.CONNECTING:
-        try {
-          await this.performConnect();
-        } catch (err: any) {
-          this.emit("error", err);
-        }
+        this.reconnectAttempts = 0;
+        this.clearReconnectTimer();
+        await this.performConnect();
         break;
 
       case KNXUSBState.CONNECTED:
+        this.reconnectAttempts = 0;
+        this.clearReconnectTimer();
         this.emit("connected");
+        break;
+
+      case KNXUSBState.RECONNECTING:
+        this.closeDevice();
+        if (oldState === KNXUSBState.CONNECTED) {
+          this.emit("disconnected");
+        }
+        this.scheduleReconnection();
         break;
 
       case KNXUSBState.DISCONNECTED:
       case KNXUSBState.FAULTED:
+        this.clearReconnectTimer();
+        this.reconnectAttempts = 0;
         this.closeDevice();
         this.emit("disconnected");
         break;
@@ -1019,8 +1112,9 @@ export class KNXUSBConnection extends KNXService<KNXUSBOptions> {
   }
 
   private handleError(err: any) {
-    this.logger.error("KNX USB Error:", err);
-    this.fsm.transition(KNXUSBEvent.ERROR);
-    this.emit("error", err);
+    if (this.fsm.state === KNXUSBState.DISCONNECTED || this.fsm.state === KNXUSBState.FAULTED) return;
+    const error = err instanceof Error ? err : new Error(String(err));
+    this.logger.error("KNX USB Error:", error);
+    this.handleRecoverableOrFatalError(error);
   }
 }

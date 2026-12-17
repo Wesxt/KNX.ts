@@ -26,9 +26,18 @@ import { APCIEnum } from "../core/enum/APCIEnum";
  * 3. Source address correction and sanitization.
  * 4. Address filtering between KNXnetIP and other connections, and vice versa.
  */
+interface RegisteredLinkEntry {
+  link: KNXService;
+  onIndication: (cemi: CEMIInstance) => void;
+  onError: (err: unknown) => void;
+  onDisconnected: () => void;
+  onConnected: () => void;
+}
+
 export class Router extends EventEmitter {
   public readonly links: Map<string, KNXService> = new Map();
   public readonly addressTable: Map<string, { link: KNXService; key: string }> = new Map();
+  private readonly linkRegistrations: Map<string, RegisteredLinkEntry> = new Map();
 
   // knxd 'ignore' list: prevents infinite loops across different physical paths
   // Only ignores frames if they are marked as repeated in the KNX Control Field.
@@ -89,34 +98,94 @@ export class Router extends EventEmitter {
     this.gcInterval = setInterval(() => this.gcDestinationAddress(), 1000);
   }
 
+  private clearAddressTableForKey(key: string): void {
+    for (const [addr, l] of this.addressTable.entries()) {
+      if (l.key === key) {
+        this.addressTable.delete(addr);
+      }
+    }
+  }
+
+  private detachLinkRegistration(key: string): RegisteredLinkEntry | undefined {
+    const entry = this.linkRegistrations.get(key);
+    if (!entry) return undefined;
+    entry.link.off("indication", entry.onIndication);
+    entry.link.off("error", entry.onError);
+    entry.link.off("disconnected", entry.onDisconnected);
+    entry.link.off("connected", entry.onConnected);
+    this.linkRegistrations.delete(key);
+    return entry;
+  }
+
   private registerLink(key: string, link: KNXService) {
-    // ** If the key already exists, it will be overwritten.
-    if (this.links.has(key)) {
+    const existingReg = this.linkRegistrations.get(key);
+    if (existingReg) {
+      if (existingReg.link === link) {
+        // Idempotent re-registration of the exact same link (e.g. after reconnect):
+        // restore it in `this.links` without duplicating event listeners.
+        link.isCacheDelegated = true;
+        link.isEventsDelegated = true;
+        if (!this.links.has(key)) {
+          this.links.set(key, link);
+          this.logger.info(`Link re-registered: ${key}`);
+        }
+        return;
+      }
+
+      // Replacing a different link instance under the same key: detach old listeners and disconnect it.
       this.logger.info(
         `This link (${key}) already exist, the link register it will be disconnect to start the new link`,
       );
-      const l = this.links.get(key) as KNXService;
-      l.disconnect();
+      this.detachLinkRegistration(key);
+      this.clearAddressTableForKey(key);
+      this.links.delete(key);
+      existingReg.link.disconnect();
     }
+
     link.isCacheDelegated = true;
     link.isEventsDelegated = true;
     this.links.set(key, link);
     this.logger.info(`Link registered: ${key}`);
 
-    link.on("indication", (cemi: CEMIInstance) => {
+    const onIndication = (cemi: CEMIInstance) => {
+      if (this.links.get(key) !== link) return;
       this.processIncoming(cemi, link, key);
-    });
+    };
 
-    link.on("error", (err) => {
-      this.logger.error({ link: key, err: err }, "Link error");
+    const onError = (err: unknown) => {
+      this.logger.error({ link: key, err }, "Link error");
       this.emit("error", { link: key, error: err });
+    };
+
+    // knxd pattern: deactivate link while disconnected, keeping registration so auto-reconnect
+    // automatically restores routing when `connected` fires again without listener duplication.
+    const onDisconnected = () => {
+      if (this.links.get(key) !== link) return;
+      this.logger.info(`Link disconnected: ${key}`);
+      this.clearAddressTableForKey(key);
+      this.links.delete(key);
+    };
+
+    const onConnected = () => {
+      if (this.linkRegistrations.get(key)?.link !== link) return;
+      if (!this.links.has(key)) {
+        this.links.set(key, link);
+        this.logger.info(`Link re-registered after reconnect: ${key}`);
+      }
+    };
+
+    this.linkRegistrations.set(key, {
+      link,
+      onIndication,
+      onError,
+      onDisconnected,
+      onConnected,
     });
 
-    // knxd pattern: cleanup when link goes down
-    link.on("disconnected", () => {
-      this.logger.info(`Link disconnected: ${key}`);
-      this.unregisterLink(key);
-    });
+    link.on("indication", onIndication);
+    link.on("error", onError);
+    link.on("disconnected", onDisconnected);
+    link.on("connected", onConnected);
   }
 
   /**
@@ -145,14 +214,12 @@ export class Router extends EventEmitter {
   }
 
   public unregisterLink(key: string | "TPUART" | "KNXUSB") {
-    if (!this.links.has(key)) throw new Error(`This key is not yet registered: ${key}`);
-
-    // Cleanup routing table
-    for (const [addr, l] of this.addressTable.entries()) {
-      if (l.key === key) {
-        this.addressTable.delete(addr);
-      }
+    if (!this.links.has(key) && !this.linkRegistrations.has(key)) {
+      throw new Error(`This key is not yet registered: ${key}`);
     }
+
+    this.detachLinkRegistration(key);
+    this.clearAddressTableForKey(key);
     this.links.delete(key);
   }
 
@@ -320,19 +387,54 @@ export class Router extends EventEmitter {
 
   /**
    * Broadcasts a CEMI message to all registered links.
+   * When `replaceIA` is true, clones the frame per link before rewriting `sourceAddress`
+   * so concurrent sends across links cannot race on the same CEMI instance.
    */
   public async send(cemi: CEMIInstance, replaceIA = false): Promise<void> {
+    const rawBuf =
+      replaceIA && "sourceAddress" in cemi && typeof (cemi as { toBuffer?: () => Buffer }).toBuffer === "function"
+        ? (cemi as { toBuffer: () => Buffer }).toBuffer()
+        : null;
+
     const promises = Array.from(this.links.entries()).map(async ([key, link]) => {
+      let frameToSend: CEMIInstance = cemi;
       if (replaceIA && "sourceAddress" in cemi) {
-        cemi.sourceAddress = link.individualAddress;
+        if (rawBuf) {
+          const cloned = CEMI.fromBuffer(rawBuf);
+          if (cloned && "sourceAddress" in cloned) {
+            cloned.sourceAddress = link.individualAddress;
+            frameToSend = cloned;
+          }
+        } else {
+          cemi.sourceAddress = link.individualAddress;
+        }
       }
       try {
-        await link.send(cemi);
+        await link.send(frameToSend);
       } catch (err: any) {
         this.logger.debug({ link: key, err: err.message }, "Broadcast failed for link");
       }
     });
     await Promise.all(promises);
+  }
+
+  /**
+   * Send a GroupValue_Write telegram using an already-encoded DPT payload buffer to all registered links.
+   */
+  public async writeGroupRaw(destination: string, data: Buffer, isShort: boolean): Promise<void> {
+    const cf1 = new ControlField(0xbc);
+    const cf2 = new ExtendedControlField(0xe0);
+    const tpci = new TPCI(TPCIType.T_DATA_GROUP_PDU);
+    const tpdu = new TPDU(
+      tpci,
+      new APDU(tpci, new APCI(APCIEnum.A_GroupValue_Write_Protocol_Data_Unit), data, isShort),
+      data,
+    );
+
+    const cemi = new CEMI.DataLinkLayerCEMI["L_Data.req"](null, cf1, cf2, "0.0.0", destination, tpdu);
+    this.logger.debug({ service: cemi.constructor.name }, "Sending GroupValue_Write");
+
+    return this.send(cemi, true);
   }
 
   /**
@@ -389,23 +491,7 @@ export class Router extends EventEmitter {
       throw new Error("Cannot encode value without DPT or basic type (boolean/number/Buffer)");
     }
 
-    const cf1 = new ControlField(0xbc);
-    const cf2 = new ExtendedControlField(0xe0);
-    const tpdu = new TPDU(
-      new TPCI(TPCIType.T_DATA_GROUP_PDU),
-      new APDU(
-        new TPCI(TPCIType.T_DATA_GROUP_PDU),
-        new APCI(APCIEnum.A_GroupValue_Write_Protocol_Data_Unit),
-        data,
-        isShort,
-      ),
-      data,
-    );
-
-    const cemi = new CEMI.DataLinkLayerCEMI["L_Data.req"](null, cf1, cf2, "0.0.0", destination, tpdu);
-    this.logger.debug({ service: cemi.constructor.name }, "Sending GroupValue_Write");
-
-    return this.send(cemi, true);
+    return this.writeGroupRaw(destination, data, isShort);
   }
 
   private gcDestinationAddress() {
@@ -417,11 +503,24 @@ export class Router extends EventEmitter {
   }
 
   async connect(): Promise<void> {
-    await Promise.all(Array.from(this.links.values()).map((link) => link.connect()));
+    const targets = new Set<KNXService>([
+      ...this.links.values(),
+      ...Array.from(this.linkRegistrations.values(), (r) => r.link),
+    ]);
+    await Promise.all(Array.from(targets).map((link) => link.connect()));
   }
 
   disconnect(): void {
     clearInterval(this.gcInterval);
-    this.links.forEach((l) => l.disconnect());
+    const targets = new Set<KNXService>([
+      ...this.links.values(),
+      ...Array.from(this.linkRegistrations.values(), (r) => r.link),
+    ]);
+    for (const key of Array.from(this.linkRegistrations.keys())) {
+      this.detachLinkRegistration(key);
+    }
+    this.links.clear();
+    this.addressTable.clear();
+    targets.forEach((l) => l.disconnect());
   }
 }

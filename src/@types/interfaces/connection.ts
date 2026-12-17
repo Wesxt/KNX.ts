@@ -452,7 +452,7 @@ export interface KNXDiscoveredDevice {
  * Options for KNXnet/IP discovery (`SEARCH_REQUEST` / `SEARCH_REQUEST_EXTENDED` with SRPs).
  */
 export interface KNXDiscoverOptions {
-  /** Target unicast IP (optional for UDP multicast, required for TCP). */
+  /** Target unicast IP or IPv4 CIDR range (`/24`–`/32`) for UDP, or required unicast IP for TCP. */
   ip?: string;
   /** Local interface IP for UDP discovery endpoint HPAI. */
   ipLocal?: string;
@@ -471,6 +471,30 @@ export interface KNXDiscoverOptions {
    * Defaults to `true` when no SRPs are provided and `false` when SRPs are present so SRP filters take effect.
    */
   includeLegacySearch?: boolean;
+  /**
+   * When `ipLocal` is omitted on multicast/broadcast UDP discovery, probe all candidate non-virtual
+   * IPv4 network interfaces (physical LAN first, then VPN) instead of only the first NIC.
+   * Defaults to `true`.
+   */
+  allInterfaces?: boolean;
+  /**
+   * Whether to also send `DESCRIPTION_REQUEST` (`0x0203`, including NAT HPAI `0.0.0.0:0` for small target sets)
+   * on unicast/CIDR UDP discovery and accept `DESCRIPTION_RESPONSE` (`0x0204`).
+   * Defaults to `true` when no SRP filters are set, `false` when SRP filters are active.
+   */
+  useDescription?: boolean;
+  /**
+   * For multicast/broadcast UDP discovery (without SRP filters), fall back to a unicast `DESCRIPTION_REQUEST`
+   * sweep across local `/24` (or smaller) LAN subnets when multicast returns no devices — or run in parallel
+   * for custom multicast groups, filtering fallback hits by `routingMulticastAddress`.
+   * Defaults to `false`.
+   */
+  subnetFallback?: boolean;
+  /**
+   * For single-host unicast UDP discovery, resolve shortly after the first valid response
+   * instead of waiting for the full `timeout`. Defaults to `true`.
+   */
+  earlyResolveOnFirst?: boolean;
   /** Raw Search Request Parameter (SRP) blocks to include in `SEARCH_REQUEST_EXTENDED`. */
   srps?: SRP[];
   /** Convenience SRP: filter for servers in programming mode (`0x01`). */

@@ -61,6 +61,7 @@ export enum KNXServerState {
   STOPPED = "STOPPED",
   STARTING = "STARTING",
   RUNNING = "RUNNING",
+  RECONNECTING = "RECONNECTING",
   FAULTED = "FAULTED",
 }
 
@@ -71,6 +72,9 @@ export enum KNXServerEvent {
   START = "START",
   STOP = "STOP",
   RUNNING = "RUNNING",
+  CONNECTION_LOST = "CONNECTION_LOST",
+  RETRY = "RETRY",
+  FAIL_FATAL = "FAIL_FATAL",
   ERROR = "ERROR",
 }
 
@@ -145,6 +149,9 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
   private maxTunnelConnections: number;
   private clientAddrsStartInt: number;
   private secureRoutingTimer: SecureRoutingTimer | null = null;
+  private reconnectAttempts: number = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private lastError: Error | null = null;
 
   constructor(options: KNXnetIPServerOptions) {
     super(options);
@@ -159,10 +166,19 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
         },
         [KNXServerState.STARTING]: {
           [KNXServerEvent.RUNNING]: KNXServerState.RUNNING,
+          [KNXServerEvent.CONNECTION_LOST]: KNXServerState.RECONNECTING,
           [KNXServerEvent.ERROR]: KNXServerState.FAULTED,
           [KNXServerEvent.STOP]: KNXServerState.STOPPED,
         },
         [KNXServerState.RUNNING]: {
+          [KNXServerEvent.CONNECTION_LOST]: KNXServerState.RECONNECTING,
+          [KNXServerEvent.ERROR]: KNXServerState.FAULTED,
+          [KNXServerEvent.STOP]: KNXServerState.STOPPED,
+        },
+        [KNXServerState.RECONNECTING]: {
+          [KNXServerEvent.RUNNING]: KNXServerState.RUNNING,
+          [KNXServerEvent.RETRY]: KNXServerState.RECONNECTING,
+          [KNXServerEvent.FAIL_FATAL]: KNXServerState.FAULTED,
           [KNXServerEvent.ERROR]: KNXServerState.FAULTED,
           [KNXServerEvent.STOP]: KNXServerState.STOPPED,
         },
@@ -372,8 +388,17 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       this.once("connected", onRunning);
       this.once("error", onError);
 
-      this.fsm.transition(KNXServerEvent.START);
+      if (this.fsm.state !== KNXServerState.RECONNECTING && this.fsm.state !== KNXServerState.STARTING) {
+        this.fsm.transition(KNXServerEvent.START);
+      }
     });
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
   }
 
   private isMulticastIp(ip?: string): boolean {
@@ -382,6 +407,53 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     if (parts.length !== 4) return false;
     const first = Number(parts[0]);
     return Number.isInteger(first) && first >= 224 && first <= 239;
+  }
+
+  private handleRecoverableOrFatalError(error: Error): void {
+    this.lastError = error;
+    if (this.options.autoReconnect === true) {
+      if (this.fsm.state === KNXServerState.RECONNECTING) {
+        this.fsm.transition(KNXServerEvent.RETRY);
+      } else {
+        this.fsm.transition(KNXServerEvent.CONNECTION_LOST);
+      }
+      return;
+    }
+    this.fsm.transition(KNXServerEvent.ERROR);
+    this.emit("error", error);
+  }
+
+  private scheduleReconnection(): void {
+    this.clearReconnectTimer();
+    const configuredMax = this.options.maxReconnectAttempts ?? 10;
+    const unlimited = configuredMax <= 0 || !Number.isFinite(configuredMax);
+    const delay = this.options.reconnectDelay ?? 5000;
+
+    if (!unlimited && this.reconnectAttempts >= configuredMax) {
+      this.fsm.transition(KNXServerEvent.FAIL_FATAL);
+      const suffix = this.lastError ? `: ${this.lastError.message}` : "";
+      this.emit(
+        "error",
+        new Error(`KNXnet/IP Server faulted: Max reconnection attempts (${configuredMax}) exceeded${suffix}`),
+      );
+      return;
+    }
+
+    this.reconnectAttempts++;
+    const attemptLabel = unlimited ? `#${this.reconnectAttempts}` : `#${this.reconnectAttempts}/${configuredMax}`;
+    this.logger.warn(`FSM Reconnection: scheduling KNXnet/IP Server restart ${attemptLabel} in ${delay}ms...`);
+    this.emit("reconnecting", {
+      attempt: this.reconnectAttempts,
+      maxAttempts: unlimited ? Infinity : configuredMax,
+      delay,
+      error: this.lastError,
+    });
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.fsm.state !== KNXServerState.RECONNECTING) return;
+      void this.performConnect();
+    }, delay);
   }
 
   private async performConnect(): Promise<void> {
@@ -395,11 +467,6 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       this.handleMessage(msg, rinfo);
     });
 
-    this.socket.on("error", (err) => {
-      this.fsm.transition(KNXServerEvent.ERROR);
-      this.emit("error", err);
-    });
-
     try {
       await new Promise<void>((resolve, reject) => {
         const socket = this.socket as dgram.Socket;
@@ -409,6 +476,10 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
         socket.once("error", onBindError);
         socket.bind(this.options.port ?? 3671, () => {
           socket.removeListener("error", onBindError);
+          socket.on("error", (err) => {
+            if (this.fsm.state === KNXServerState.STOPPED || this.fsm.state === KNXServerState.FAULTED) return;
+            this.handleRecoverableOrFatalError(err instanceof Error ? err : new Error(String(err)));
+          });
           try {
             this._udpPort = socket.address().port;
             socket.setBroadcast(true);
@@ -463,15 +534,24 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
         await this.startTcpServer();
       }
 
+      if (this.fsm.state === KNXServerState.STOPPED) {
+        this.closeServer();
+        return;
+      }
+
       if (this.secureRoutingTimer) {
         this.secureRoutingTimer.start(true);
       }
 
+      this.lastError = null;
       this.fsm.transition(KNXServerEvent.RUNNING);
     } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
       this.closeServer();
-      this.fsm.transition(KNXServerEvent.ERROR);
-      throw err;
+      if (this.fsm.state === KNXServerState.STOPPED) {
+        return;
+      }
+      this.handleRecoverableOrFatalError(error);
     }
   }
 
@@ -484,11 +564,6 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     });
     this.tcpServer = server;
 
-    server.on("error", (err) => {
-      this.logger.error(`TCP server error: ${err.message}`);
-      this.emit("error", err);
-    });
-
     await new Promise<void>((resolve, reject) => {
       const onListenError = (err: Error) => {
         server.removeListener("listening", onListening);
@@ -496,6 +571,11 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       };
       const onListening = () => {
         server.removeListener("error", onListenError);
+        server.on("error", (err) => {
+          this.logger.error(`TCP server error: ${err.message}`);
+          if (this.fsm.state === KNXServerState.STOPPED || this.fsm.state === KNXServerState.FAULTED) return;
+          this.handleRecoverableOrFatalError(err instanceof Error ? err : new Error(String(err)));
+        });
         const addr = server.address();
         this._tcpPort = typeof addr === "object" && addr ? addr.port : desiredPort;
         this.logger.info(`TCP server listening on ${bindHost}:${this._tcpPort}`);
@@ -508,6 +588,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
   }
 
   disconnect(): void {
+    this.clearReconnectTimer();
     this.fsm.transition(KNXServerEvent.STOP);
   }
 
@@ -521,22 +602,28 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     this.tcpClients.clear();
 
     if (this.tcpServer) {
+      const tcpSrv = this.tcpServer;
+      this.tcpServer = null;
       try {
-        this.tcpServer.close();
+        tcpSrv.removeAllListeners();
+        tcpSrv.on("error", () => {});
+        tcpSrv.close();
       } catch {
         /* Ignore */
       }
-      this.tcpServer = null;
     }
     this._tcpPort = 0;
 
     if (this.socket) {
+      const sock = this.socket as dgram.Socket;
+      this.socket = null;
       try {
-        (this.socket as dgram.Socket).close();
+        sock.removeAllListeners();
+        sock.on("error", () => {});
+        sock.close();
       } catch {
         /* Ignore */
       }
-      this.socket = null;
     }
     this._udpPort = 0;
     this.clearTimers();
@@ -547,19 +634,29 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
     switch (newState) {
       case KNXServerState.STARTING:
-        try {
-          await this.performConnect();
-        } catch (err: any) {
-          this.emit("error", err);
-        }
+        this.reconnectAttempts = 0;
+        this.clearReconnectTimer();
+        await this.performConnect();
         break;
 
       case KNXServerState.RUNNING:
+        this.reconnectAttempts = 0;
+        this.clearReconnectTimer();
         this.emit("connected");
+        break;
+
+      case KNXServerState.RECONNECTING:
+        this.closeServer();
+        if (oldState === KNXServerState.RUNNING) {
+          this.emit("disconnected");
+        }
+        this.scheduleReconnection();
         break;
 
       case KNXServerState.STOPPED:
       case KNXServerState.FAULTED:
+        this.clearReconnectTimer();
+        this.reconnectAttempts = 0;
         this.closeServer();
         this.emit("disconnected");
         break;
@@ -620,7 +717,6 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       conn.close();
     });
     this._tunnelConnections.clear();
-    this.removeAllListeners();
   }
 
   private handleTcpConnection(socket: net.Socket): void {

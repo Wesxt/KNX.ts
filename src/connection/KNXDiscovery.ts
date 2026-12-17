@@ -24,10 +24,20 @@ import {
   SupportedServicesDIB,
   TunnellingInfoDIB,
 } from "../core/KNXnetIPStructures";
-import { getNetworkInfo } from "../utils/localIp";
+import {
+  getNetworkInfo,
+  isBroadcastIpv4,
+  isMulticastIpv4,
+  isValidIpv4,
+  listCandidateLocalInterfaces,
+  LocalIpv4Interface,
+} from "../utils/localIp";
 import { TcpFrameReader } from "./TcpFrameReader";
 import { KNXHelper } from "../utils/KNXHelper";
 import { DeviceDescriptorType0 } from "../core/resources/DeviceDescriptorType";
+
+const DEFAULT_MULTICAST_IP = "224.0.23.12";
+const DEFAULT_KNX_PORT = 3671;
 
 const ALL_DIB_TYPES: number[] = [
   DescriptionType.DEVICE_INFO,
@@ -86,6 +96,56 @@ function formatIpAssignmentMethod(method: number): string {
   }
 }
 
+function ipToInt(ip: string): number {
+  const [a, b, c, d] = ip.split(".").map(Number);
+  return (((a << 24) >>> 0) | (b << 16) | (c << 8) | d) >>> 0;
+}
+
+function intToIp(num: number): string {
+  return [(num >>> 24) & 0xff, (num >>> 16) & 0xff, (num >>> 8) & 0xff, num & 0xff].join(".");
+}
+
+/**
+ * Expands a `/24`..`/32` IPv4 CIDR notation string into individual host IP addresses.
+ * Returns `null` if the string is not a valid supported CIDR range.
+ */
+export function expandCidrHosts(cidr: string, maxHosts = 254): string[] | null {
+  const match = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(cidr.trim());
+  if (!match) return null;
+  const baseIp = match[1];
+  const prefix = Number(match[2]);
+  if (!isValidIpv4(baseIp) || prefix < 24 || prefix > 32) {
+    return null;
+  }
+  if (prefix === 32) return [baseIp];
+
+  const mask = (~0 << (32 - prefix)) >>> 0;
+  const network = (ipToInt(baseIp) & mask) >>> 0;
+  const broadcast = (network | (~mask >>> 0)) >>> 0;
+  const hosts: string[] = [];
+  for (let addr = network + 1; addr < broadcast && hosts.length < maxHosts; addr++) {
+    hosts.push(intToIp(addr >>> 0));
+  }
+  return hosts;
+}
+
+function expandInterfaceSubnetHosts(address: string, netmask: string, maxHosts = 254): string[] {
+  if (!isValidIpv4(address) || !isValidIpv4(netmask)) return [];
+  const maskInt = ipToInt(netmask);
+  const hostBits = ~maskInt >>> 0;
+  // Only auto-sweep /24 or smaller LAN subnets to avoid huge /16 scans
+  if (hostBits === 0 || hostBits > 255) return [];
+  const network = (ipToInt(address) & maskInt) >>> 0;
+  const broadcast = (network | hostBits) >>> 0;
+  const selfInt = ipToInt(address);
+  const hosts: string[] = [];
+  for (let addr = network + 1; addr < broadcast && hosts.length < maxHosts; addr++) {
+    if (addr >>> 0 === selfInt) continue;
+    hosts.push(intToIp(addr >>> 0));
+  }
+  return hosts;
+}
+
 function buildSearchSrps(options: KNXDiscoverOptions): { srps: SRP[]; hasUserFilters: boolean } {
   const srps: SRP[] = [...(options.srps ?? [])];
   let hasUserFilters = srps.length > 0;
@@ -125,23 +185,49 @@ function buildSearchPacket(serviceType: KNXnetIPServiceType, clientHPAI: HPAI, s
   return Buffer.concat([header.toBuffer(), body]);
 }
 
-function parseSearchResponseIntoMap(msg: Buffer, discoveredDevices: Map<string, KNXDiscoveredDevice>): void {
+function buildDescriptionPacket(clientHPAI: HPAI): Buffer {
+  const body = clientHPAI.toBuffer();
+  const header = new KNXnetIPHeader(
+    KNXnetIPServiceType.DESCRIPTION_REQUEST,
+    KNXnetIPHeader.HEADER_SIZE_10 + body.length,
+  );
+  return Buffer.concat([header.toBuffer(), body]);
+}
+
+function parseDiscoveryResponseIntoMap(
+  msg: Buffer,
+  discoveredDevices: Map<string, KNXDiscoveredDevice>,
+  rinfo?: { address: string; port: number },
+): boolean {
   const header = KNXnetIPHeader.fromBuffer(msg);
+  const body = msg.subarray(KNXnetIPHeader.HEADER_SIZE_10);
+
+  let ip = rinfo?.address ?? "0.0.0.0";
+  let port = rinfo?.port ?? DEFAULT_KNX_PORT;
+  let offset = 0;
+
   if (
-    header.serviceType !== KNXnetIPServiceType.SEARCH_RESPONSE &&
-    header.serviceType !== KNXnetIPServiceType.SEARCH_RESPONSE_EXTENDED
+    header.serviceType === KNXnetIPServiceType.SEARCH_RESPONSE ||
+    header.serviceType === KNXnetIPServiceType.SEARCH_RESPONSE_EXTENDED
   ) {
-    return;
+    if (body.length < 8) return false;
+    const hpaiLen = body.readUInt8(0);
+    if (hpaiLen >= 8 && body.length >= hpaiLen) {
+      const hpai = HPAI.fromBuffer(body);
+      if (hpai.ipAddress !== "0.0.0.0") ip = hpai.ipAddress;
+      if (hpai.port > 0) port = hpai.port;
+    }
+    offset = hpaiLen >= 8 ? hpaiLen : 8;
+  } else if (header.serviceType === KNXnetIPServiceType.DESCRIPTION_RESPONSE) {
+    offset = 0;
+  } else {
+    return false;
   }
 
-  const body = msg.subarray(KNXnetIPHeader.HEADER_SIZE_10);
-  if (body.length < 8) return;
-  const hpai = HPAI.fromBuffer(body);
-
-  const deviceKey = `${hpai.ipAddress}:${hpai.port}`;
+  const deviceKey = `${ip}:${port}`;
   const entry: KNXDiscoveredDevice = discoveredDevices.get(deviceKey) ?? {
-    ip: hpai.ipAddress,
-    port: hpai.port,
+    ip,
+    port,
     knxMediumRaw: 0,
     knxMedium: "Unknown",
     deviceStatusRaw: 0,
@@ -156,12 +242,11 @@ function parseSearchResponseIntoMap(msg: Buffer, discoveredDevices: Map<string, 
     friendlyName: "",
   };
 
-  let offset = 8;
   let parsedAnyDib = false;
 
-  while (offset < body.length) {
+  while (offset + 2 <= body.length) {
     const dibLen = body.readUInt8(offset);
-    if (dibLen === 0 || offset + dibLen > body.length) break;
+    if (dibLen < 2 || offset + dibLen > body.length) break;
     const dib = DIB.fromBuffer(body.subarray(offset, offset + dibLen));
     offset += dibLen;
 
@@ -183,16 +268,25 @@ function parseSearchResponseIntoMap(msg: Buffer, discoveredDevices: Map<string, 
       entry.serialNumberHex = dib.serialNumber.toString("hex");
       entry.routingMulticastAddress = dib.routingMulticastAddress;
       entry.macAddress = dib.macAddress;
-      entry.friendlyName = dib.friendlyName;
+      if (dib.friendlyName || !entry.friendlyName) {
+        entry.friendlyName = dib.friendlyName;
+      }
     } else if (dib instanceof SupportedServicesDIB) {
       parsedAnyDib = true;
-      entry.supportedServices = dib.services.map((s) => ({
+      const mappedServices = dib.services.map((s) => ({
         family: s.family,
         familyName: getServiceFamilyName(s.family),
         version: s.version,
       }));
-      entry.supportsTcp = dib.services.some((s) => s.family === AllowedSupportedServiceFamilies.Core && s.version >= 2);
-      entry.supportsSecurity = dib.services.some((s) => s.family === AllowedSupportedServiceFamilies.Security);
+      if (!entry.supportedServices || mappedServices.length >= entry.supportedServices.length) {
+        entry.supportedServices = mappedServices;
+      }
+      entry.supportsTcp =
+        Boolean(entry.supportsTcp) ||
+        dib.services.some((s) => s.family === AllowedSupportedServiceFamilies.Core && s.version >= 2);
+      entry.supportsSecurity =
+        Boolean(entry.supportsSecurity) ||
+        dib.services.some((s) => s.family === AllowedSupportedServiceFamilies.Security);
     } else if (dib instanceof IPConfigDIB) {
       parsedAnyDib = true;
       entry.ipConfig = {
@@ -231,6 +325,9 @@ function parseSearchResponseIntoMap(msg: Buffer, discoveredDevices: Map<string, 
         familyName: getServiceFamilyName(s.family),
         securityVersion: s.securityVersion,
       }));
+      if (dib.services.length > 0) {
+        entry.supportsSecurity = true;
+      }
     } else if (dib instanceof TunnellingInfoDIB) {
       parsedAnyDib = true;
       entry.tunnellingInfo = {
@@ -267,6 +364,39 @@ function parseSearchResponseIntoMap(msg: Buffer, discoveredDevices: Map<string, 
   if (parsedAnyDib) {
     discoveredDevices.set(deviceKey, entry);
   }
+  return parsedAnyDib;
+}
+
+function mergeDiscoveredMaps(maps: Array<Map<string, KNXDiscoveredDevice>>): KNXDiscoveredDevice[] {
+  const merged = new Map<string, KNXDiscoveredDevice>();
+  for (const map of maps) {
+    for (const [key, dev] of map.entries()) {
+      const prev = merged.get(key);
+      if (!prev) {
+        merged.set(key, dev);
+      } else {
+        merged.set(key, {
+          ...prev,
+          ...dev,
+          friendlyName: dev.friendlyName || prev.friendlyName,
+          supportedServices:
+            (dev.supportedServices?.length ?? 0) >= (prev.supportedServices?.length ?? 0)
+              ? (dev.supportedServices ?? prev.supportedServices)
+              : prev.supportedServices,
+          securedServices: (dev.securedServices?.length ?? 0) > 0 ? dev.securedServices : prev.securedServices,
+          tunnellingInfo: dev.tunnellingInfo ?? prev.tunnellingInfo,
+          ipConfig: dev.ipConfig ?? prev.ipConfig,
+          ipCurrentConfig: dev.ipCurrentConfig ?? prev.ipCurrentConfig,
+          knxAddresses: dev.knxAddresses ?? prev.knxAddresses,
+          extendedDeviceInfo: dev.extendedDeviceInfo ?? prev.extendedDeviceInfo,
+          manufacturerData: dev.manufacturerData ?? prev.manufacturerData,
+          supportsTcp: Boolean(prev.supportsTcp) || Boolean(dev.supportsTcp),
+          supportsSecurity: Boolean(prev.supportsSecurity) || Boolean(dev.supportsSecurity),
+        });
+      }
+    }
+  }
+  return Array.from(merged.values()).sort((a, b) => a.ip.localeCompare(b.ip) || a.port - b.port);
 }
 
 async function discoverOverTcp(
@@ -300,7 +430,7 @@ async function discoverOverTcp(
       try {
         const frames = reader.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
         for (const frame of frames) {
-          parseSearchResponseIntoMap(frame, discoveredDevices);
+          parseDiscoveryResponseIntoMap(frame, discoveredDevices, { address: targetIp, port });
           if (discoveredDevices.size > 0) {
             finish();
             return;
@@ -316,91 +446,275 @@ async function discoverOverTcp(
   });
 }
 
-async function discoverOverUdp(
-  targetIp: string,
-  ipLocal: string,
-  port: number,
-  timeout: number,
-  useExtended: boolean,
-  includeLegacySearch: boolean,
-  srps: SRP[],
-): Promise<KNXDiscoveredDevice[]> {
-  return new Promise<KNXDiscoveredDevice[]>((resolve, reject) => {
-    const socket = dgram.createSocket({ type: "udp4", reuseAddr: true });
-    const discoveredDevices = new Map<string, KNXDiscoveredDevice>();
-    let settled = false;
+async function probeUdpTargets(params: {
+  targets: string[];
+  port: number;
+  bindIp?: string;
+  timeoutMs: number;
+  includeLegacySearch: boolean;
+  useExtended: boolean;
+  srps: SRP[];
+  sendDescription: boolean;
+  earlyResolveOnFirst?: boolean;
+}): Promise<Map<string, KNXDiscoveredDevice>> {
+  const discoveredDevices = new Map<string, KNXDiscoveredDevice>();
+  if (params.targets.length === 0) return discoveredDevices;
 
-    const finish = (err?: Error) => {
+  return new Promise<Map<string, KNXDiscoveredDevice>>((resolve) => {
+    const socket = dgram.createSocket({ type: "udp4", reuseAddr: true });
+    let settled = false;
+    let earlyTimer: NodeJS.Timeout | null = null;
+
+    const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (earlyTimer) clearTimeout(earlyTimer);
       try {
         socket.close();
       } catch {
         // Ignore already-closed socket
       }
-      if (err) reject(err);
-      else resolve(Array.from(discoveredDevices.values()));
+      resolve(discoveredDevices);
     };
 
-    socket.on("message", (msg: Buffer) => {
+    socket.on("message", (msg: Buffer, rinfo: dgram.RemoteInfo) => {
       try {
-        parseSearchResponseIntoMap(msg, discoveredDevices);
+        const ok = parseDiscoveryResponseIntoMap(msg, discoveredDevices, rinfo);
+        if (ok && params.earlyResolveOnFirst && !earlyTimer) {
+          const graceMs = Math.min(350, Math.max(50, Math.floor(params.timeoutMs * 0.5)));
+          earlyTimer = setTimeout(finish, graceMs);
+        }
       } catch {
         // Ignore parsing errors for individual packets
       }
     });
 
-    const timer = setTimeout(() => finish(), timeout);
-    socket.on("error", (err) => finish(err));
+    const timer = setTimeout(finish, params.timeoutMs);
+    socket.on("error", () => finish());
 
-    const bindHost = ipLocal !== "" ? ipLocal : targetIp === "127.0.0.1" ? "127.0.0.1" : undefined;
+    const isLoopbackOnly = params.targets.length === 1 && params.targets[0] === "127.0.0.1";
+    const bindHost =
+      params.bindIp && isValidIpv4(params.bindIp) ? params.bindIp : isLoopbackOnly ? "127.0.0.1" : undefined;
 
     socket.bind(0, bindHost, () => {
-      const netInfo = getNetworkInfo();
-      const advertisedIp = ipLocal !== "" ? ipLocal : targetIp === "127.0.0.1" ? "127.0.0.1" : netInfo.address;
-      const clientHPAI = new HPAI(HostProtocolCode.IPV4_UDP, advertisedIp, socket.address().port);
-
       try {
-        socket.setBroadcast(true);
-        socket.setMulticastTTL(128);
+        const localPort = socket.address().port;
+        const advertisedIp = bindHost ?? (isLoopbackOnly ? "127.0.0.1" : getNetworkInfo().address);
+        const clientHPAI = new HPAI(HostProtocolCode.IPV4_UDP, advertisedIp, localPort);
 
-        if (includeLegacySearch) {
-          socket.send(buildSearchPacket(KNXnetIPServiceType.SEARCH_REQUEST, clientHPAI, []), port, targetIp);
+        socket.setBroadcast(true);
+        if (params.includeLegacySearch || params.useExtended) {
+          try {
+            socket.setMulticastTTL(128);
+            if (bindHost && bindHost !== "127.0.0.1") {
+              socket.setMulticastInterface(bindHost);
+            }
+          } catch {
+            // Ignore on interfaces without multicast support
+          }
         }
-        if (useExtended) {
-          socket.send(buildSearchPacket(KNXnetIPServiceType.SEARCH_REQUEST_EXTENDED, clientHPAI, srps), port, targetIp);
+
+        const legacyPacket = params.includeLegacySearch
+          ? buildSearchPacket(KNXnetIPServiceType.SEARCH_REQUEST, clientHPAI, [])
+          : null;
+        const extendedPacket = params.useExtended
+          ? buildSearchPacket(KNXnetIPServiceType.SEARCH_REQUEST_EXTENDED, clientHPAI, params.srps)
+          : null;
+        const descPacket = params.sendDescription ? buildDescriptionPacket(clientHPAI) : null;
+        const descNatPacket =
+          params.sendDescription && params.targets.length <= 4 ? buildDescriptionPacket(HPAI.NULL_HPAI) : null;
+
+        for (const targetIp of params.targets) {
+          if (legacyPacket) {
+            socket.send(legacyPacket, params.port, targetIp);
+          }
+          if (extendedPacket) {
+            socket.send(extendedPacket, params.port, targetIp);
+          }
+          if (descPacket) {
+            socket.send(descPacket, params.port, targetIp);
+          }
+          if (descNatPacket) {
+            socket.send(descNatPacket, params.port, targetIp);
+          }
         }
-      } catch (e) {
-        finish(e as Error);
+      } catch {
+        finish();
       }
     });
   });
 }
 
 /**
- * Discovers KNXnet/IP servers using `SEARCH_REQUEST` and/or `SEARCH_REQUEST_EXTENDED` (with SRPs),
- * returning all available Device, Service, IP, Address, Tunnelling and Security information.
+ * Discovers KNXnet/IP servers using `SEARCH_REQUEST`, `SEARCH_REQUEST_EXTENDED` (with SRPs),
+ * and optionally `DESCRIPTION_REQUEST` (unicast / CIDR / `/24` LAN fallback), returning all available
+ * Device, Service, IP, Address, Tunnelling and Security information.
  */
 export async function discoverKnxDevices(options: KNXDiscoverOptions = {}): Promise<KNXDiscoveredDevice[]> {
   const transport = options.transport ?? "UDP";
-  const port = options.port ?? 3671;
-  const timeout = options.timeout ?? 3000;
+  const parsedPort = Number(options.port);
+  const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : DEFAULT_KNX_PORT;
+  const parsedTimeout = Number(options.timeout);
+  const timeout = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.round(parsedTimeout) : 3000;
   const { srps, hasUserFilters } = buildSearchSrps(options);
 
+  // Case 1: Explicit TCP unicast discovery
   if (transport === "TCP") {
-    const targetIp =
-      options.ip ?? (options.ipMulticast && options.ipMulticast !== "224.0.23.12" ? options.ipMulticast : "");
-    if (!targetIp) {
+    const targetIp = (
+      options.ip ?? (options.ipMulticast && options.ipMulticast !== DEFAULT_MULTICAST_IP ? options.ipMulticast : "")
+    ).trim();
+    if (!targetIp || !isValidIpv4(targetIp) || isMulticastIpv4(targetIp)) {
       throw new Error("Target unicast IP (`options.ip`) is required for TCP SEARCH_REQUEST_EXTENDED");
     }
     return discoverOverTcp(targetIp, port, timeout, srps);
   }
 
-  const targetIp = options.ip ?? options.ipMulticast ?? "224.0.23.12";
-  const ipLocal = options.ipLocal ?? "";
+  const target = (options.ip ?? options.ipMulticast ?? DEFAULT_MULTICAST_IP).trim() || DEFAULT_MULTICAST_IP;
+  const ipLocal = options.ipLocal && isValidIpv4(options.ipLocal.trim()) ? options.ipLocal.trim() : undefined;
   const useExtended = options.useExtended ?? true;
   const includeLegacySearch = options.includeLegacySearch ?? !hasUserFilters;
+  const sendDescription = options.useDescription ?? !hasUserFilters;
 
-  return discoverOverUdp(targetIp, ipLocal, port, timeout, useExtended, includeLegacySearch, srps);
+  // Case 2: CIDR range (e.g. 192.168.0.0/24)
+  const cidrHosts = expandCidrHosts(target);
+  if (cidrHosts && cidrHosts.length > 0) {
+    const res = await probeUdpTargets({
+      targets: cidrHosts,
+      port,
+      bindIp: ipLocal,
+      timeoutMs: timeout,
+      includeLegacySearch: false,
+      useExtended: hasUserFilters ? useExtended : false,
+      srps,
+      sendDescription,
+    });
+    return mergeDiscoveredMaps([res]);
+  }
+
+  // Invalid IPv4 target
+  if (!isValidIpv4(target)) {
+    return [];
+  }
+
+  // Case 3: Single unicast IPv4 (e.g. 192.168.0.218 or 127.0.0.1)
+  if (!isMulticastIpv4(target) && !isBroadcastIpv4(target)) {
+    const res = await probeUdpTargets({
+      targets: [target],
+      port,
+      bindIp: ipLocal,
+      timeoutMs: timeout,
+      includeLegacySearch,
+      useExtended,
+      srps,
+      sendDescription,
+      earlyResolveOnFirst: options.earlyResolveOnFirst ?? true,
+    });
+    return mergeDiscoveredMaps([res]);
+  }
+
+  // Case 4: Multicast (default 224.0.23.12 or custom 224.x-239.x) or Broadcast
+  const candidateIfaces = listCandidateLocalInterfaces();
+  const useAllInterfaces = options.allInterfaces ?? true;
+  const selectedIfaces: LocalIpv4Interface[] = ipLocal
+    ? [
+        candidateIfaces.find((i) => i.address === ipLocal) ?? {
+          name: "custom",
+          address: ipLocal,
+          netmask: "255.255.255.0",
+          mac: "00:00:00:00:00:00",
+          isVirtualOrVpn: false,
+        },
+      ]
+    : useAllInterfaces
+      ? candidateIfaces
+      : [];
+
+  const allowSubnetFallback = options.subnetFallback === true && !hasUserFilters;
+  const isCustomMulticast = isMulticastIpv4(target) && target !== DEFAULT_MULTICAST_IP;
+  const multicastTimeout = allowSubnetFallback ? Math.min(timeout, 1500) : timeout;
+
+  const runMulticastSearch = async (): Promise<Array<Map<string, KNXDiscoveredDevice>>> => {
+    if (selectedIfaces.length > 0) {
+      return Promise.all(
+        selectedIfaces.map((iface) =>
+          probeUdpTargets({
+            targets: [target],
+            port,
+            bindIp: iface.address,
+            timeoutMs: multicastTimeout,
+            includeLegacySearch,
+            useExtended,
+            srps,
+            sendDescription: false,
+          }),
+        ),
+      );
+    }
+    return [
+      await probeUdpTargets({
+        targets: [target],
+        port,
+        timeoutMs: multicastTimeout,
+        includeLegacySearch,
+        useExtended,
+        srps,
+        sendDescription: false,
+      }),
+    ];
+  };
+
+  const runSubnetFallback = async (): Promise<Array<Map<string, KNXDiscoveredDevice>>> => {
+    const fallbackIfaces = selectedIfaces.length > 0 ? selectedIfaces : candidateIfaces;
+    const lanIfaces = fallbackIfaces.filter((iface) => Boolean(ipLocal) || !iface.isVirtualOrVpn);
+    const fallbackTimeout = Math.max(1200, Math.min(timeout, 2500));
+
+    const rawMaps = await Promise.all(
+      lanIfaces.map((iface) => {
+        const hosts = expandInterfaceSubnetHosts(iface.address, iface.netmask);
+        if (hosts.length === 0) {
+          return Promise.resolve(new Map<string, KNXDiscoveredDevice>());
+        }
+        return probeUdpTargets({
+          targets: hosts,
+          port,
+          bindIp: iface.address,
+          timeoutMs: fallbackTimeout,
+          includeLegacySearch: false,
+          useExtended: false,
+          srps: [],
+          sendDescription: true,
+        });
+      }),
+    );
+
+    if (!isCustomMulticast) {
+      return rawMaps;
+    }
+
+    // For custom multicast groups (e.g. 224.0.23.156), keep only gateways advertising that exact routingMulticastAddress
+    return rawMaps.map((m) => {
+      const filtered = new Map<string, KNXDiscoveredDevice>();
+      for (const [key, dev] of m.entries()) {
+        if (dev.routingMulticastAddress === target) {
+          filtered.set(key, dev);
+        }
+      }
+      return filtered;
+    });
+  };
+
+  if (isCustomMulticast && allowSubnetFallback) {
+    const [multicastMaps, fallbackMaps] = await Promise.all([runMulticastSearch(), runSubnetFallback()]);
+    return mergeDiscoveredMaps([...multicastMaps, ...fallbackMaps]);
+  }
+
+  const multicastMaps = await runMulticastSearch();
+  const multicastFound = mergeDiscoveredMaps(multicastMaps);
+  if (multicastFound.length > 0 || !allowSubnetFallback) {
+    return multicastFound;
+  }
+
+  const fallbackMaps = await runSubnetFallback();
+  return mergeDiscoveredMaps(fallbackMaps);
 }

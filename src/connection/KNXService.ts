@@ -101,6 +101,28 @@ export abstract class KNXService<TOptions extends AllConnectionOptions = AllConn
   abstract get connectionState(): string;
 
   /**
+   * Send a GroupValue_Write telegram using an already-encoded DPT payload buffer.
+   * @param destination The group address (e.g., "1/1/1")
+   * @param data Encoded payload bytes
+   * @param isShort True for <= 6-bit short APDU payloads (e.g., DPT 1, 2, 3), false for >= 1-byte payloads
+   */
+  public async writeGroupRaw(destination: string, data: Buffer, isShort: boolean): Promise<void> {
+    const cf1 = new ControlField(0xbc);
+    const cf2 = new ExtendedControlField(0xe0);
+    const tpci = new TPCI(TPCIType.T_DATA_GROUP_PDU);
+    const tpdu = new TPDU(
+      tpci,
+      new APDU(tpci, new APCI(APCIEnum.A_GroupValue_Write_Protocol_Data_Unit), data, isShort),
+      data,
+    );
+
+    const cemi = new CEMI.DataLinkLayerCEMI["L_Data.req"](null, cf1, cf2, this.individualAddress, destination, tpdu);
+    this.logger.debug({ service: cemi.constructor.name }, "Sending GroupValue_Write");
+
+    return this.send(cemi) as Promise<void>;
+  }
+
+  /**
    * Send a GroupValue_Write telegram to a group address.
    * @param destination The group address (e.g., "1/1/1")
    * @param value The value to write.
@@ -130,23 +152,7 @@ export abstract class KNXService<TOptions extends AllConnectionOptions = AllConn
       throw new Error("Cannot encode value without DPT or basic type (boolean/number/Buffer)");
     }
 
-    const cf1 = new ControlField(0xbc);
-    const cf2 = new ExtendedControlField(0xe0);
-    const tpdu = new TPDU(
-      new TPCI(TPCIType.T_DATA_GROUP_PDU),
-      new APDU(
-        new TPCI(TPCIType.T_DATA_GROUP_PDU),
-        new APCI(APCIEnum.A_GroupValue_Write_Protocol_Data_Unit),
-        data,
-        isShort,
-      ),
-      data,
-    );
-
-    const cemi = new CEMI.DataLinkLayerCEMI["L_Data.req"](null, cf1, cf2, this.individualAddress, destination, tpdu);
-    this.logger.debug({ service: cemi.constructor.name }, "Sending GroupValue_Write");
-
-    return this.send(cemi) as Promise<void>;
+    return this.writeGroupRaw(destination, data, isShort);
   }
 
   /**

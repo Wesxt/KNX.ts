@@ -11,6 +11,14 @@ export type {
 } from "./@types/types/Enumerations";
 export { KNXnetIPServer, KNXServerState, KNXServerEvent } from "./connection/KNXnetIPServer";
 export { KNXTunneling, KNXTunnelingState, KNXTunnelingEvent } from "./connection/KNXTunneling";
+export { discoverKnxDevices, expandCidrHosts } from "./connection/KNXDiscovery";
+export {
+  listCandidateLocalInterfaces,
+  isValidIpv4,
+  isMulticastIpv4,
+  isBroadcastIpv4,
+  type LocalIpv4Interface,
+} from "./utils/localIp";
 export * from "./connection/Router";
 export * from "./connection/TPUART";
 export * from "./connection/KNXUSBConnection";
