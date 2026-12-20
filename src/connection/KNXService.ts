@@ -101,6 +101,17 @@ export abstract class KNXService<TOptions extends AllConnectionOptions = AllConn
   abstract get connectionState(): string;
 
   /**
+   * Indicates whether this service emits a link-layer `L_Data.con` (`0x2E`) confirmation
+   * on `"indication"` for every transmitted `L_Data.req` (`0x11`).
+   *
+   * True for KNXnet/IP Tunnelling (Link Layer, `03_08_04` §2.2.1 / §2.5) and KNX USB (`03_06_03`).
+   * False for KNXnet/IP Multicast Routing and custom services without link-layer confirmations.
+   */
+  public get supportsDataConfirmation(): boolean {
+    return false;
+  }
+
+  /**
    * Send a GroupValue_Write telegram using an already-encoded DPT payload buffer.
    * @param destination The group address (e.g., "1/1/1")
    * @param data Encoded payload bytes

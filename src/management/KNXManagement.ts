@@ -1,6 +1,8 @@
 import { KNXService } from "../connection/KNXService";
 import { CEMI, CEMIInstance } from "../core/CEMI";
 import { APCIEnum } from "../core/enum/APCIEnum";
+import { AddressType } from "../core/enum/EnumControlFieldExtended";
+import { APDU } from "../core/layers/data/APDU";
 import { DeviceDescriptorType0 } from "../core/resources/DeviceDescriptorType";
 import { getKNXManufacturerName } from "../core/resources/KNXManufacturers";
 import { MESSAGE_CODE_FIELD } from "../core/MessageCodeField";
@@ -330,6 +332,11 @@ export interface OpenSessionOptions {
    * or an options object to customize `toolAccess`, `key`, `confidentiality`, or `autoSync`.
    */
   secure?: boolean | (Omit<TransportDataSecureOptions, "manager"> & { manager?: KnxDataSecure });
+  /**
+   * Overrides the automatic `DM_Connect` retry count when a device immediately replies with `T_Disconnect`
+   * (e.g. Style 1 Event `E00` per `03_03_04` §5.4.1 & `03_05_02` §3.2.1).
+   */
+  connectRetries?: number;
 }
 
 export interface DecodedSecurityIndividualAddressEntry {
@@ -956,9 +963,11 @@ export class KNXManagementSession {
   }
 
   /**
-   * `DMP_ProgModeSwitch_RCo` (03_05_02 §3.13.2):
-   * Switches the remote device's Programming Mode ON or OFF via `PID_PROG_MODE` (54) on Object 0,
-   * with automatic fallback to BCU memory `0x0060` (preserving bits 1..6 and computing even parity in bit 7).
+   * `DMP_ProgModeSwitch_RCo` (03_05_02 §3.13.2 / 03_05_01 §4.3.5 & §4.26.3):
+   * Switches the remote device's Programming Mode ON or OFF via `PID_PROG_MODE` (54) on Object 0
+   * (Realisation Type 1), with automatic fallback to BCU memory `0x0060` (Realisation Type 2:
+   * reads current byte, skips redundant writes, and flips bit 0 + inverts parity bit 7 via `^ 0x81`
+   * per `03_05_01` §4.26.3.1 & §4.26.3.4).
    */
   public async setProgrammingMode(enabled: boolean): Promise<void> {
     try {
@@ -979,8 +988,18 @@ export class KNXManagementSession {
       }
     }
     const current = await this.readMemory(0x0060, 1);
-    const baseByte = current.length >= 1 ? current.readUInt8(0) & 0x7e : 0x60;
-    const newByte = withEvenParityBit7(enabled ? baseByte | 0x01 : baseByte & ~0x01);
+    if (current.length >= 1) {
+      const currByte = current.readUInt8(0);
+      const currEnabled = (currByte & 0x01) !== 0;
+      if (currEnabled === enabled) {
+        return;
+      }
+      // 03_05_01 §4.26.3.1 & §4.26.3.4.1: preserve bits 1..6, toggle bit 0, and invert p_parity (bit 7)
+      const newByte = currByte ^ 0x81;
+      await this.writeMemory(0x0060, Buffer.from([newByte]), { verify: false });
+      return;
+    }
+    const newByte = withEvenParityBit7(enabled ? 0x61 : 0x60);
     await this.writeMemory(0x0060, Buffer.from([newByte]), { verify: false });
   }
 
@@ -2567,6 +2586,7 @@ export class KNXManagement {
       sourceAddress: this.sourceAddress,
       ackTimeoutMs: timeoutOverrideMs ?? this.options.ackTimeoutMs,
       responseTimeoutMs: timeoutOverrideMs ?? this.options.responseTimeoutMs,
+      connectRetries: sessionOptions?.connectRetries,
       dataSecure: dataSecureCfg,
     });
   }
@@ -3158,7 +3178,7 @@ export class KNXManagement {
       throw new Error(`Invalid KNX Individual Address: ${individualAddress}`);
     }
 
-    const conn = this.createTransportConnection(individualAddress, timeoutMs);
+    const conn = this.createTransportConnection(individualAddress, timeoutMs, { connectRetries: 0 });
     try {
       await conn.connect();
       await conn.request(
@@ -3373,15 +3393,160 @@ export class KNXManagement {
     return this.withSession(individualAddress, (s) => s.readFunctionPropertyStateExtended(params));
   }
 
-  public async readProgrammingMode(individualAddress: string): Promise<boolean> {
-    return this.withSession(individualAddress, (s) => s.readProgrammingMode());
+  /**
+   * `DMP_ReducedInterfaceObjectRead_R` (03_05_02 §3.27.3 / 03_03_07 Table 1 & §3.4.4.1):
+   * Reads an Interface Object Property value over connectionless `T_Data_Individual` without
+   * opening a Transport Layer session (`T_Connect`). Useful when a device has another active
+   * Transport Layer connection or closes connections aggressively.
+   */
+  public async readPropertyConnectionless(
+    individualAddress: string,
+    params: PropertyValueReadParams,
+    options: { timeoutMs?: number; retries?: number } = {},
+  ): Promise<DecodedPropertyValueResponse> {
+    if (!KNXHelper.isValidIndividualAddress(individualAddress)) {
+      throw new Error(`Invalid KNX Individual Address: ${individualAddress}`);
+    }
+    const apdu = await this.sendIndividualRequest(
+      individualAddress,
+      APCIEnum.A_PropertyValue_Read_Protocol_Data_Unit,
+      encodePropertyValueReadData(params),
+      false,
+      APCIEnum.A_PropertyValue_Response_Protocol_Data_Unit,
+      {
+        timeoutMs: options.timeoutMs ?? this.options.responseTimeoutMs,
+        retries: options.retries ?? 1,
+        matchPayload: (respApdu) =>
+          respApdu.data.length >= 4 &&
+          respApdu.data.readUInt8(0) === (params.objectIndex & 0xff) &&
+          respApdu.data.readUInt8(1) === (params.propertyId & 0xff),
+      },
+    );
+    return decodePropertyValueResponseData(apdu.data);
+  }
+
+  /**
+   * `DMP_ReducedInterfaceObjectWrite_R` (03_05_02 §3.25.3 / 03_03_07 Table 1 & §3.4.4.2):
+   * Writes an Interface Object Property value over connectionless `T_Data_Individual` without
+   * opening a Transport Layer session (`T_Connect`). Per `03_03_04` §5, `T_Data_Individual`
+   * bypasses the connection-oriented Transport Layer state machine completely.
+   */
+  public async writePropertyConnectionless(
+    individualAddress: string,
+    params: PropertyValueWriteParams,
+    options: { verify?: boolean; timeoutMs?: number; retries?: number } = {},
+  ): Promise<DecodedPropertyValueResponse> {
+    if (!KNXHelper.isValidIndividualAddress(individualAddress)) {
+      throw new Error(`Invalid KNX Individual Address: ${individualAddress}`);
+    }
+    const apdu = await this.sendIndividualRequest(
+      individualAddress,
+      APCIEnum.A_PropertyValue_Write_Protocol_Data_Unit,
+      encodePropertyValueWriteData(params),
+      false,
+      APCIEnum.A_PropertyValue_Response_Protocol_Data_Unit,
+      {
+        timeoutMs: options.timeoutMs ?? this.options.responseTimeoutMs,
+        retries: options.retries ?? 1,
+        matchPayload: (respApdu) =>
+          respApdu.data.length >= 4 &&
+          respApdu.data.readUInt8(0) === (params.objectIndex & 0xff) &&
+          respApdu.data.readUInt8(1) === (params.propertyId & 0xff),
+      },
+    );
+    const decoded = decodePropertyValueResponseData(apdu.data);
+    const expectedCount = params.count ?? 1;
+    if (expectedCount > 0 && decoded.count === 0) {
+      throw new Error(
+        `A_PropertyValue_Write rejected by ${individualAddress} (objectIndex=${params.objectIndex}, propertyId=${params.propertyId})`,
+      );
+    }
+    if ((options.verify ?? false) && !decoded.data.equals(params.data)) {
+      throw new Error(
+        `A_PropertyValue_Write verification mismatch on ${individualAddress}: wrote ${params.data.toString("hex")}, read back ${decoded.data.toString("hex")}`,
+      );
+    }
+    return decoded;
+  }
+
+  public async readProgrammingMode(
+    individualAddress: string,
+    options: { communicationMode?: "auto" | "connected" | "connectionless"; timeoutMs?: number } = {},
+  ): Promise<boolean> {
+    const commMode = options.communicationMode ?? "auto";
+    if (commMode === "connectionless") {
+      const resp = await this.readPropertyConnectionless(
+        individualAddress,
+        {
+          objectIndex: 0,
+          propertyId: KNXPropertyId.PID_PROG_MODE,
+          count: 1,
+          startIndex: 1,
+        },
+        { timeoutMs: options.timeoutMs },
+      );
+      if (resp.count === 0 || resp.data.length < 1) {
+        throw new Error(`A_PropertyValue_Read(PID_PROG_MODE) rejected by ${individualAddress}`);
+      }
+      return (resp.data.readUInt8(0) & 0x01) !== 0;
+    }
+
+    try {
+      return await this.withSession(individualAddress, (s) => s.readProgrammingMode());
+    } catch (err) {
+      if (
+        commMode === "auto" &&
+        err instanceof TransportConnectionError &&
+        err.code === "REMOTE_DISCONNECT"
+      ) {
+        try {
+          const resp = await this.readPropertyConnectionless(
+            individualAddress,
+            {
+              objectIndex: 0,
+              propertyId: KNXPropertyId.PID_PROG_MODE,
+              count: 1,
+              startIndex: 1,
+            },
+            { timeoutMs: options.timeoutMs },
+          );
+          if (resp.count > 0 && resp.data.length >= 1) {
+            return (resp.data.readUInt8(0) & 0x01) !== 0;
+          }
+        } catch {
+          // Fall through and surface the original connected error
+        }
+      }
+      throw err;
+    }
   }
 
   public async setProgrammingMode(
     individualAddress: string,
     enabled: boolean,
-    options: { verifyBroadcastOnDisconnect?: boolean; broadcastVerifyTimeoutMs?: number } = {},
+    options: {
+      communicationMode?: "auto" | "connected" | "connectionless";
+      verifyBroadcastOnDisconnect?: boolean;
+      broadcastVerifyTimeoutMs?: number;
+      timeoutMs?: number;
+    } = {},
   ): Promise<void> {
+    const commMode = options.communicationMode ?? "auto";
+    if (commMode === "connectionless") {
+      await this.writePropertyConnectionless(
+        individualAddress,
+        {
+          objectIndex: 0,
+          propertyId: KNXPropertyId.PID_PROG_MODE,
+          count: 1,
+          startIndex: 1,
+          data: Buffer.from([enabled ? 0x01 : 0x00]),
+        },
+        { timeoutMs: options.timeoutMs },
+      );
+      return;
+    }
+
     try {
       return await this.withSession(individualAddress, (s) => s.setProgrammingMode(enabled));
     } catch (err) {
@@ -3397,6 +3562,30 @@ export class KNXManagement {
         const isOn = addresses.includes(individualAddress);
         if ((enabled && isOn) || (!enabled && !isOn)) {
           return;
+        }
+      }
+      // 03_05_02 §3.25.3 / 03_03_07 §3.4.4.2: if the device refused or dropped the TL connection
+      // (e.g. busy with another ETS session, Event E01), fall back to connectionless T_Data_Individual
+      if (
+        commMode === "auto" &&
+        err instanceof TransportConnectionError &&
+        err.code === "REMOTE_DISCONNECT"
+      ) {
+        try {
+          await this.writePropertyConnectionless(
+            individualAddress,
+            {
+              objectIndex: 0,
+              propertyId: KNXPropertyId.PID_PROG_MODE,
+              count: 1,
+              startIndex: 1,
+              data: Buffer.from([enabled ? 0x01 : 0x00]),
+            },
+            { timeoutMs: options.timeoutMs },
+          );
+          return;
+        } catch {
+          // Surface the original connected error if connectionless also fails
         }
       }
       throw err;
@@ -3879,6 +4068,108 @@ export class KNXManagement {
         reject(err);
       });
     });
+  }
+
+  private async sendIndividualRequest(
+    individualAddress: string,
+    apciRequest: APCIEnum | number,
+    data: Buffer,
+    isShort: boolean,
+    expectedResponseApci: APCIEnum | number,
+    options: {
+      timeoutMs?: number;
+      retries?: number;
+      matchPayload?: (apdu: APDU) => boolean;
+    } = {},
+  ): Promise<APDU> {
+    const timeoutMs = options.timeoutMs ?? this.options.responseTimeoutMs;
+    const retries = Math.max(0, Math.trunc(options.retries ?? 1));
+    let lastError: Error | null = null;
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await new Promise<APDU>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.service.removeListener("indication", onIndication);
+            reject(
+              new TransportConnectionError(
+                "RESPONSE_TIMEOUT",
+                individualAddress,
+                `Connectionless T_Data_Individual request to ${individualAddress} timed out after ${timeoutMs}ms`,
+                { ackReceived: false, remoteDisconnected: false },
+              ),
+            );
+          }, timeoutMs);
+
+          const onIndication = (cemi: CEMIInstance) => {
+            if (!("TPDU" in cemi) || !("controlField2" in cemi)) return;
+            if (cemi.controlField2?.addressType !== AddressType.INDIVIDUAL) return;
+            const tpdu = cemi.TPDU;
+            const tpci = tpdu?.tpci;
+            if (!tpci || tpci.dataControlFlag || tpci.numberedFlag) return;
+
+            if (cemi.messageCode === MESSAGE_CODE_FIELD["L_Data.con"].CEMI.value) {
+              if (cemi.destinationAddress === individualAddress && cemi.controlField1?.confirm) {
+                clearTimeout(timer);
+                this.service.removeListener("indication", onIndication);
+                reject(
+                  new TransportConnectionError(
+                    "L2_NACK",
+                    individualAddress,
+                    `T_Data_Individual request to ${individualAddress} was not acknowledged at Layer 2 (L_Data.con IAK = NOT OK)`,
+                    { ackReceived: false, remoteDisconnected: false },
+                  ),
+                );
+              }
+              return;
+            }
+
+            if (cemi.messageCode !== MESSAGE_CODE_FIELD["L_Data.ind"].CEMI.value) return;
+            if (cemi.sourceAddress !== individualAddress) return;
+            if (
+              this.sourceAddress !== "0.0.0" &&
+              cemi.destinationAddress &&
+              cemi.destinationAddress !== this.sourceAddress
+            ) {
+              return;
+            }
+            const apdu = tpdu.apdu;
+            if (!apdu) return;
+            const rawApci = apdu.apci.value;
+            const baseFourBitApci = APCIEnum[rawApci] === undefined ? rawApci & 0x03c0 : rawApci;
+            if (rawApci !== expectedResponseApci && baseFourBitApci !== expectedResponseApci) return;
+            if (options.matchPayload && !options.matchPayload(apdu)) return;
+
+            clearTimeout(timer);
+            this.service.removeListener("indication", onIndication);
+            resolve(apdu);
+          };
+
+          this.service.on("indication", onIndication);
+          const req = buildIndividualLDataReq(this.sourceAddress, individualAddress, apciRequest, data, isShort);
+          this.service.send(req).catch((err) => {
+            clearTimeout(timer);
+            this.service.removeListener("indication", onIndication);
+            reject(err);
+          });
+        });
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        // Never retry on explicit Layer-2 NACK (device offline or filtered)
+        if (err instanceof TransportConnectionError && err.code === "L2_NACK") {
+          throw err;
+        }
+      }
+    }
+
+    throw (
+      lastError ??
+      new TransportConnectionError(
+        "RESPONSE_TIMEOUT",
+        individualAddress,
+        `Connectionless T_Data_Individual request to ${individualAddress} failed`,
+      )
+    );
   }
 
   private async pingDescriptorConnectionless(individualAddress: string, timeoutMs: number): Promise<boolean> {

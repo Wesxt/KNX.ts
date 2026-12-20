@@ -1072,6 +1072,234 @@ describe("Full KNXManagement Stack (03_05_02, 03_03_07, 03_08_03)", () => {
       await session.setProgrammingMode(true);
       expect(session.isConnected).toBe(true);
     });
-    expect(mem0060 & 0x01).toBe(1);
+    expect(mem0060).toBe(0xe1); // 0x60 ^ 0x81 (bit 0 set + parity bit 7 inverted per 03_05_01 §4.26.3.1)
+  });
+
+  test("L_Data.con E20 (IAK=NOT OK) fails fast with L2_NACK and E19 paces T_Connect/T_ACK/T_Disconnect (03_03_04 §5.4.3)", async () => {
+    class DataConMockBus extends MockKNXBusService {
+      public override get supportsDataConfirmation(): boolean {
+        return true;
+      }
+    }
+
+    const bus = new DataConMockBus("15.15.241");
+    const mgmt = new KNXManagement(bus, {
+      minFrameDelayMs: 0,
+      ackTimeoutMs: 200,
+      responseTimeoutMs: 200,
+    });
+
+    const makeLDataCon = (req: CEMIInstance, negative: boolean): CEMIInstance => {
+      const anyReq = req as any;
+      const cf1 = new ControlField(anyReq.controlField1.buffer[0] | (negative ? 0x01 : 0x00));
+      if (!negative) cf1.confirm = false;
+      const cf2 = new ExtendedControlField(anyReq.controlField2.toNumber());
+      return new CEMI.DataLinkLayerCEMI["L_Data.con"](
+        null,
+        cf1,
+        cf2,
+        anyReq.sourceAddress,
+        anyReq.destinationAddress,
+        anyReq.TPDU,
+      );
+    };
+
+    // Case 1: Negative L_Data.con (E20) on T_Connect -> immediate L2_NACK without sending T_Disconnect
+    bus.setResponder((cemi) => {
+      const anyCemi = cemi as any;
+      if (anyCemi.destinationAddress === "1.1.99") {
+        setTimeout(() => bus.injectIndication(makeLDataCon(cemi, true)), 5);
+      }
+    });
+
+    let caught: unknown;
+    try {
+      await mgmt.openSession("1.1.99");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TransportConnectionError);
+    expect((caught as TransportConnectionError).code).toBe("L2_NACK");
+    expect((caught as TransportConnectionError).ackReceived).toBe(false);
+    expect((caught as TransportConnectionError).remoteDisconnected).toBe(false);
+
+    // Case 2: Positive L_Data.con (E19) paces T_Connect -> request -> T_ACK -> T_Disconnect
+    const trace: string[] = [];
+    bus.setResponder((cemi) => {
+      const anyCemi = cemi as any;
+      if (anyCemi.destinationAddress !== "1.1.2") return;
+      const tpci = anyCemi.TPDU.tpci;
+      const rawTpci = tpci.getValue();
+
+      if (rawTpci === TPCIType.T_CONNECT_PDU) {
+        trace.push("tx:T_Connect");
+        setTimeout(() => {
+          trace.push("con:T_Connect");
+          bus.injectIndication(makeLDataCon(cemi, false));
+        }, 5);
+        return;
+      }
+      if (rawTpci === TPCIType.T_DISCONNECT_PDU) {
+        trace.push("tx:T_Disconnect");
+        setTimeout(() => {
+          trace.push("con:T_Disconnect");
+          bus.injectIndication(makeLDataCon(cemi, false));
+        }, 5);
+        return;
+      }
+      if (tpci.dataControlFlag && (rawTpci & 0xc3) === TPCIType.T_ACK_PDU) {
+        trace.push("tx:T_ACK");
+        setTimeout(() => {
+          trace.push("con:T_ACK");
+          bus.injectIndication(makeLDataCon(cemi, false));
+        }, 5);
+        return;
+      }
+      if (!tpci.dataControlFlag && tpci.numberedFlag) {
+        trace.push("tx:Req");
+        const seq = tpci.sequenceNumber;
+        setTimeout(() => bus.injectIndication(makeLDataCon(cemi, false)), 3);
+        setTimeout(() => bus.injectIndication(makeLDataInd("1.1.2", "15.15.241", TPCIType.T_ACK_PDU | (seq << 2))), 6);
+        setTimeout(
+          () =>
+            bus.injectIndication(
+              makeLDataInd(
+                "1.1.2",
+                "15.15.241",
+                TPCIType.T_DATA_CONNECTED_PDU,
+                APCIEnum.A_PropertyValue_Response_Protocol_Data_Unit,
+                Buffer.from([0x00, KNXPropertyId.PID_PROG_MODE, 0x10, 0x01, 0x01]),
+                false,
+              ),
+            ),
+          10,
+        );
+      }
+    });
+
+    const progState = await mgmt.readProgrammingMode("1.1.2");
+    expect(progState).toBe(true);
+    expect(trace).toEqual([
+      "tx:T_Connect",
+      "con:T_Connect",
+      "tx:Req",
+      "tx:T_ACK",
+      "con:T_ACK",
+      "tx:T_Disconnect",
+      "con:T_Disconnect",
+    ]);
+  });
+
+  test("retries DM_Connect once on Style 1 Event E00 immediate T_Disconnect (03_03_04 §5.4.1 / 03_05_02 §3.2.1)", async () => {
+    const bus = new MockKNXBusService("15.15.241");
+    const mgmt = new KNXManagement(bus, {
+      minFrameDelayMs: 0,
+      ackTimeoutMs: 120,
+      responseTimeoutMs: 120,
+    });
+
+    let connectCount = 0;
+    bus.setResponder((cemi) => {
+      const anyCemi = cemi as any;
+      if (anyCemi.destinationAddress !== "1.1.2") return;
+      const tpci = anyCemi.TPDU.tpci;
+      if (tpci.dataControlFlag && tpci.getValue() === TPCIType.T_CONNECT_PDU) {
+        connectCount++;
+        if (connectCount === 1) {
+          // Simulate Style 1 E00: device was in stale OPEN_IDLE -> sends T_Disconnect & closes
+          bus.injectIndication(makeLDataInd("1.1.2", "15.15.241", TPCIType.T_DISCONNECT_PDU));
+        }
+        return;
+      }
+      if (!tpci.dataControlFlag && tpci.numberedFlag) {
+        if (connectCount === 1) {
+          // Stale frame arriving while device is CLOSED (E04 -> A10)
+          bus.injectIndication(makeLDataInd("1.1.2", "15.15.241", TPCIType.T_DISCONNECT_PDU));
+          return;
+        }
+        const seq = tpci.sequenceNumber;
+        bus.injectIndication(makeLDataInd("1.1.2", "15.15.241", TPCIType.T_ACK_PDU | (seq << 2)));
+        setTimeout(() => {
+          bus.injectIndication(
+            makeLDataInd(
+              "1.1.2",
+              "15.15.241",
+              TPCIType.T_DATA_CONNECTED_PDU,
+              APCIEnum.A_PropertyValue_Response_Protocol_Data_Unit,
+              Buffer.from([0x00, KNXPropertyId.PID_PROG_MODE, 0x10, 0x01, 0x01]),
+              false,
+            ),
+          );
+        }, 5);
+      }
+    });
+
+    await expect(mgmt.setProgrammingMode("1.1.2", true)).resolves.toBeUndefined();
+    expect(connectCount).toBe(2);
+  });
+
+  test("connectionless T_Data_Individual read/writeProperty and ProgMode fallback when device refuses T_Connect (03_05_02 §3.25.3 / §3.27.3)", async () => {
+    const bus = new MockKNXBusService("15.15.241");
+    const mgmt = new KNXManagement(bus, {
+      minFrameDelayMs: 0,
+      ackTimeoutMs: 100,
+      responseTimeoutMs: 100,
+    });
+
+    let progModeVal = 0x00;
+    bus.setResponder((cemi) => {
+      const anyCemi = cemi as any;
+      if (anyCemi.destinationAddress !== "1.1.2") return;
+      const tpci = anyCemi.TPDU.tpci;
+      const apdu: APDU = anyCemi.TPDU.apdu;
+
+      // Always refuse connected TL (simulating Event E01: device busy with another ETS TL session)
+      if (tpci.dataControlFlag && tpci.getValue() === TPCIType.T_CONNECT_PDU) {
+        bus.injectIndication(makeLDataInd("1.1.2", "15.15.241", TPCIType.T_DISCONNECT_PDU));
+        return;
+      }
+      if (!tpci.dataControlFlag && tpci.numberedFlag) {
+        bus.injectIndication(makeLDataInd("1.1.2", "15.15.241", TPCIType.T_DISCONNECT_PDU));
+        return;
+      }
+
+      // Connectionless T_Data_Individual bypasses TL FSM (03_03_04 §5)
+      if (!tpci.dataControlFlag && !tpci.numberedFlag) {
+        if (apdu.apci.value === APCIEnum.A_PropertyValue_Write_Protocol_Data_Unit) {
+          progModeVal = apdu.data.readUInt8(4);
+          bus.injectIndication(
+            makeLDataInd(
+              "1.1.2",
+              "15.15.241",
+              TPCIType.T_DATA_INDIVIDUAL_PDU,
+              APCIEnum.A_PropertyValue_Response_Protocol_Data_Unit,
+              Buffer.from([0x00, KNXPropertyId.PID_PROG_MODE, 0x10, 0x01, progModeVal]),
+              false,
+            ),
+          );
+        } else if (apdu.apci.value === APCIEnum.A_PropertyValue_Read_Protocol_Data_Unit) {
+          bus.injectIndication(
+            makeLDataInd(
+              "1.1.2",
+              "15.15.241",
+              TPCIType.T_DATA_INDIVIDUAL_PDU,
+              APCIEnum.A_PropertyValue_Response_Protocol_Data_Unit,
+              Buffer.from([0x00, KNXPropertyId.PID_PROG_MODE, 0x10, 0x01, progModeVal]),
+              false,
+            ),
+          );
+        }
+      }
+    });
+
+    // High-level setProgrammingMode and readProgrammingMode fall back transparently to T_Data_Individual
+    await expect(mgmt.setProgrammingMode("1.1.2", true)).resolves.toBeUndefined();
+    expect(progModeVal).toBe(0x01);
+    await expect(mgmt.readProgrammingMode("1.1.2")).resolves.toBe(true);
+
+    // Explicit connectionless write/read also work directly
+    await mgmt.setProgrammingMode("1.1.2", false, { communicationMode: "connectionless" });
+    expect(progModeVal).toBe(0x00);
+    await expect(mgmt.readProgrammingMode("1.1.2", { communicationMode: "connectionless" })).resolves.toBe(false);
   });
 });

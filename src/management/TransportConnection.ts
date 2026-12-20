@@ -15,6 +15,7 @@ import { buildConnectedLDataReq, buildTAckReq, buildTConnectReq, buildTDisconnec
 
 export type TransportErrorCode =
   | "NOT_CONNECTED"
+  | "L2_NACK"
   | "REMOTE_DISCONNECT"
   | "LOCAL_DISCONNECT"
   | "INACTIVITY_TIMEOUT"
@@ -24,10 +25,13 @@ export type TransportErrorCode =
   | "SYNC_TIMEOUT";
 
 export type TransportCloseReason =
+  | "l2_nack"
   | "remote_disconnect"
   | "inactivity_timeout"
   | "ack_retries_exhausted"
   | "local_close";
+
+const delayMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Typed Transport Layer error thrown by {@link TransportConnection}.
@@ -84,6 +88,22 @@ export interface TransportConnectionOptions {
   responseTimeoutMs?: number;
   connectionTimeoutMs?: number;
   maxRetries?: number;
+  /**
+   * Wait for link-layer `L_Data.con` (`0x2E`) on `T_Connect` (`E19`/`E20` per `03_03_04` §5.4.3 /
+   * `03_05_02` §3.2.1), `T_ACK` (`A2` → `E23`), and `T_Disconnect` (`A14` → `E21`) when supported
+   * by the underlying `KNXService`. Defaults to `service.supportsDataConfirmation`.
+   */
+  waitForDataCon?: boolean;
+  /** Maximum time in ms to wait for a link-layer `L_Data.con` confirmation. Defaults to `1000`. */
+  dataConTimeoutMs?: number;
+  /**
+   * Maximum number of automatic `DM_Connect` retries when the remote device immediately replies
+   * with `T_Disconnect` before accepting any `T_Data_Connected` (e.g. Style 1 Event `E00` clearing
+   * a stale open connection, per `03_03_04` §5.4.1 & `03_05_02` §3.2.1). Defaults to `1`.
+   */
+  connectRetries?: number;
+  /** Backoff delay in ms before retrying `T_Connect` after an immediate remote `T_Disconnect`. Defaults to `150`. */
+  connectRetryDelayMs?: number;
   /** Optional KNX Data Security configuration for securing all APDUs exchanged over this connection. */
   dataSecure?: TransportDataSecureOptions;
 }
@@ -101,6 +121,10 @@ export class TransportConnection {
   private readonly responseTimeoutMs: number;
   private readonly connectionTimeoutMs: number;
   private readonly maxRetries: number;
+  private readonly waitForDataCon: boolean;
+  private readonly dataConTimeoutMs: number;
+  private readonly connectRetries: number;
+  private readonly connectRetryDelayMs: number;
   private readonly dataSecure?: TransportDataSecureOptions;
 
   private txSequence: number = 0;
@@ -108,8 +132,15 @@ export class TransportConnection {
   private _isConnected: boolean = false;
   private _remoteDisconnected: boolean = false;
   private _closeReason: TransportCloseReason | null = null;
+  private hasRetriedInitialConnect: boolean = false;
   private connectionTimer: NodeJS.Timeout | null = null;
   private indicationHandler: ((cemi: CEMIInstance) => void) | null = null;
+
+  private pendingDataConWaiter: {
+    expectedTpciRaw: number;
+    resolve: (res: { confirmed: boolean; negative: boolean; timedOut: boolean }) => void;
+    timer: NodeJS.Timeout;
+  } | null = null;
 
   private pendingAckWaiter: {
     expectedSeq: number;
@@ -142,6 +173,10 @@ export class TransportConnection {
     this.responseTimeoutMs = options.responseTimeoutMs ?? 3000;
     this.connectionTimeoutMs = options.connectionTimeoutMs ?? 6000;
     this.maxRetries = options.maxRetries ?? 3;
+    this.waitForDataCon = options.waitForDataCon ?? service.supportsDataConfirmation;
+    this.dataConTimeoutMs = options.dataConTimeoutMs ?? 1000;
+    this.connectRetries = Math.max(0, Math.trunc(options.connectRetries ?? 1));
+    this.connectRetryDelayMs = Math.max(0, Math.trunc(options.connectRetryDelayMs ?? 150));
     this.dataSecure = options.dataSecure;
   }
 
@@ -166,27 +201,126 @@ export class TransportConnection {
   }
 
   /**
-   * Opens the Transport Layer connection by sending T_Connect.
+   * Opens the Transport Layer connection by sending `T_Connect` (`03_03_04` §5.4.3 Style 3 / `03_05_02` §3.2.1).
+   *
+   * When supported by the link-layer service (`KNXTunneling` / `KNXUSBConnection`), waits for `L_Data.con`:
+   * - `IAK = OK` (`E19`) transitions to `OPEN_IDLE`.
+   * - `IAK = NOT OK` (`E20`) aborts immediately with `TransportConnectionError("L2_NACK")`.
+   * - Immediate remote `T_Disconnect` (`E00`/`E01`) retries `T_Connect` up to `connectRetries` times per `03_05_02` §3.2.1.
    */
   public async connect(): Promise<void> {
     if (this._isConnected) return;
-    this.txSequence = 0;
-    this.rxSequence = 0;
-    this._remoteDisconnected = false;
-    this._closeReason = null;
-
-    this.indicationHandler = (cemi: CEMIInstance) => this.onIndication(cemi);
-    this.service.on("indication", this.indicationHandler);
-
-    const connectCemi = buildTConnectReq(this.sourceAddress, this.destinationAddress);
-
-    this._isConnected = true;
-    this.resetConnectionTimer();
-    await this.service.send(connectCemi);
+    this.hasRetriedInitialConnect = false;
+    await this.performTConnect();
 
     if (this.dataSecure && (this.dataSecure.autoSync ?? true)) {
       await this.syncDataSecure();
     }
+  }
+
+  private async performTConnect(): Promise<void> {
+    for (let attempt = 0; attempt <= this.connectRetries; attempt++) {
+      this.clearTimers();
+      this.clearPendingDataConWaiter();
+      if (this.indicationHandler) {
+        this.service.removeListener("indication", this.indicationHandler);
+        this.indicationHandler = null;
+      }
+
+      this.txSequence = 0;
+      this.rxSequence = 0;
+      this._remoteDisconnected = false;
+      this._closeReason = null;
+
+      this.indicationHandler = (cemi: CEMIInstance) => this.onIndication(cemi);
+      this.service.on("indication", this.indicationHandler);
+
+      const connectCemi = buildTConnectReq(this.sourceAddress, this.destinationAddress);
+
+      this._isConnected = true;
+      this.resetConnectionTimer();
+
+      const con = await this.sendWithOptionalDataCon(connectCemi, TPCIType.T_CONNECT_PDU, this.dataConTimeoutMs);
+
+      if (con.negative) {
+        this.clearTimers();
+        if (this.indicationHandler) {
+          this.service.removeListener("indication", this.indicationHandler);
+          this.indicationHandler = null;
+        }
+        this._isConnected = false;
+        this._closeReason = "l2_nack";
+        throw new TransportConnectionError(
+          "L2_NACK",
+          this.destinationAddress,
+          `T_Connect to ${this.destinationAddress} was not acknowledged at Layer 2 (L_Data.con IAK = NOT OK)`,
+          { ackReceived: false, remoteDisconnected: false },
+        );
+      }
+
+      if (this._remoteDisconnected || !this._isConnected) {
+        if (attempt < this.connectRetries) {
+          if (this.connectRetryDelayMs > 0) {
+            await delayMs(this.connectRetryDelayMs);
+          }
+          continue;
+        }
+        throw this.createNotConnectedError();
+      }
+
+      this.resetConnectionTimer();
+      return;
+    }
+  }
+
+  private canRetryInitialConnect(): boolean {
+    return (
+      this._remoteDisconnected &&
+      this.txSequence === 0 &&
+      !this.hasRetriedInitialConnect &&
+      this.connectRetries > 0 &&
+      !this.dataSecure
+    );
+  }
+
+  private clearPendingDataConWaiter(): void {
+    if (this.pendingDataConWaiter) {
+      const waiter = this.pendingDataConWaiter;
+      this.pendingDataConWaiter = null;
+      clearTimeout(waiter.timer);
+      waiter.resolve({ confirmed: false, negative: false, timedOut: false });
+    }
+  }
+
+  private async sendWithOptionalDataCon(
+    cemi: CEMIInstance,
+    expectedTpciRaw: number,
+    timeoutMs: number,
+  ): Promise<{ confirmed: boolean; negative: boolean; timedOut: boolean }> {
+    if (!this.waitForDataCon) {
+      await this.service.send(cemi);
+      return { confirmed: false, negative: false, timedOut: false };
+    }
+
+    this.clearPendingDataConWaiter();
+    const conPromise = new Promise<{ confirmed: boolean; negative: boolean; timedOut: boolean }>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingDataConWaiter?.timer === timer) {
+          this.pendingDataConWaiter = null;
+          resolve({ confirmed: false, negative: false, timedOut: true });
+        }
+      }, timeoutMs);
+      this.pendingDataConWaiter = { expectedTpciRaw, resolve, timer };
+    });
+
+    try {
+      await this.service.send(cemi);
+    } catch (err) {
+      this.clearPendingDataConWaiter();
+      throw err;
+    }
+
+    return conPromise;
   }
 
   /**
@@ -260,7 +394,15 @@ export class TransportConnection {
     expectedResponseApci: APCIEnum | number | (APCIEnum | number)[],
   ): Promise<APDU> {
     if (!this.isConnected) {
-      throw this.createNotConnectedError();
+      if (this.canRetryInitialConnect()) {
+        this.hasRetriedInitialConnect = true;
+        if (this.connectRetryDelayMs > 0) {
+          await delayMs(this.connectRetryDelayMs);
+        }
+        await this.performTConnect();
+      } else {
+        throw this.createNotConnectedError();
+      }
     }
 
     const seq = this.txSequence;
@@ -334,6 +476,21 @@ export class TransportConnection {
         if (waiterRef.timer) clearTimeout(waiterRef.timer);
         this.pendingResponseWaiter = null;
       }
+      // Recover once from a Style 1 Event E00 crossing-frame T_Disconnect arriving right as seq=0 went out
+      if (
+        seq === 0 &&
+        err instanceof TransportConnectionError &&
+        err.code === "REMOTE_DISCONNECT" &&
+        !err.ackReceived &&
+        this.canRetryInitialConnect()
+      ) {
+        this.hasRetriedInitialConnect = true;
+        if (this.connectRetryDelayMs > 0) {
+          await delayMs(this.connectRetryDelayMs);
+        }
+        await this.performTConnect();
+        return this.request(apciRequest, data, isShort, expectedResponseApci);
+      }
       throw err;
     }
   }
@@ -349,7 +506,15 @@ export class TransportConnection {
     isShort: boolean = false,
   ): Promise<void> {
     if (!this.isConnected) {
-      throw this.createNotConnectedError();
+      if (this.canRetryInitialConnect()) {
+        this.hasRetriedInitialConnect = true;
+        if (this.connectRetryDelayMs > 0) {
+          await delayMs(this.connectRetryDelayMs);
+        }
+        await this.performTConnect();
+      } else {
+        throw this.createNotConnectedError();
+      }
     }
 
     const seq = this.txSequence;
@@ -370,8 +535,26 @@ export class TransportConnection {
         })
       : plainReqCemi;
 
-    await this.sendWithAckRetry(reqCemi, seq);
-    this.txSequence = (this.txSequence + 1) & 0x0f;
+    try {
+      await this.sendWithAckRetry(reqCemi, seq);
+      this.txSequence = (this.txSequence + 1) & 0x0f;
+    } catch (err) {
+      if (
+        seq === 0 &&
+        err instanceof TransportConnectionError &&
+        err.code === "REMOTE_DISCONNECT" &&
+        !err.ackReceived &&
+        this.canRetryInitialConnect()
+      ) {
+        this.hasRetriedInitialConnect = true;
+        if (this.connectRetryDelayMs > 0) {
+          await delayMs(this.connectRetryDelayMs);
+        }
+        await this.performTConnect();
+        return this.sendConnectedUnconfirmed(apciRequest, data, isShort);
+      }
+      throw err;
+    }
   }
 
   /**
@@ -395,18 +578,16 @@ export class TransportConnection {
   }
 
   /**
-   * Closes the Transport Layer connection. When `sendDisconnectPdu` is true (default), transmits T_Disconnect.
+   * Closes the Transport Layer connection. When `sendDisconnectPdu` is true (default), transmits `T_Disconnect`
+   * and (when supported by the link-layer service) awaits its `L_Data.con` (`03_03_04` §5.5.1.7 `A14` → `E21`)
+   * so the remote device has transitioned to `CLOSED` before any follow-up session opens.
    */
   public async disconnect(
     sendDisconnectPdu: boolean = true,
     reason: TransportCloseReason = "local_close",
   ): Promise<void> {
     this.clearTimers();
-
-    if (this.indicationHandler) {
-      this.service.removeListener("indication", this.indicationHandler);
-      this.indicationHandler = null;
-    }
+    this.clearPendingDataConWaiter();
 
     const wasConnected = this._isConnected;
     this._isConnected = false;
@@ -419,7 +600,9 @@ export class TransportConnection {
         ? "REMOTE_DISCONNECT"
         : this._closeReason === "inactivity_timeout"
           ? "INACTIVITY_TIMEOUT"
-          : "LOCAL_DISCONNECT";
+          : this._closeReason === "l2_nack"
+            ? "L2_NACK"
+            : "LOCAL_DISCONNECT";
 
     const closeLabel =
       closeCode === "REMOTE_DISCONNECT"
@@ -470,9 +653,17 @@ export class TransportConnection {
       );
     }
 
-    if (wasConnected && sendDisconnectPdu && !this._remoteDisconnected) {
-      const discCemi = buildTDisconnectReq(this.sourceAddress, this.destinationAddress);
-      await this.service.send(discCemi);
+    try {
+      if (wasConnected && sendDisconnectPdu && !this._remoteDisconnected) {
+        const discCemi = buildTDisconnectReq(this.sourceAddress, this.destinationAddress);
+        await this.sendWithOptionalDataCon(discCemi, TPCIType.T_DISCONNECT_PDU, Math.min(this.dataConTimeoutMs, 500));
+      }
+    } finally {
+      this.clearPendingDataConWaiter();
+      if (this.indicationHandler) {
+        this.service.removeListener("indication", this.indicationHandler);
+        this.indicationHandler = null;
+      }
     }
   }
 
@@ -551,6 +742,30 @@ export class TransportConnection {
 
   private onIndication(cemi: CEMIInstance): void {
     if (!("TPDU" in cemi)) return;
+
+    // Handle Link-Layer L_Data.con (0x2E) for T_Connect (E19/E20), T_ACK (E23), and T_Disconnect (E21)
+    if (cemi.messageCode === MESSAGE_CODE_FIELD["L_Data.con"].CEMI.value) {
+      if (
+        this.pendingDataConWaiter &&
+        cemi.controlField2?.addressType === AddressType.INDIVIDUAL &&
+        cemi.destinationAddress === this.destinationAddress
+      ) {
+        const tpciRaw = cemi.TPDU?.tpci?.getValue();
+        if (tpciRaw === this.pendingDataConWaiter.expectedTpciRaw) {
+          const waiter = this.pendingDataConWaiter;
+          this.pendingDataConWaiter = null;
+          clearTimeout(waiter.timer);
+          waiter.resolve({
+            confirmed: true,
+            negative: Boolean(cemi.controlField1?.confirm),
+            timedOut: false,
+          });
+        }
+      }
+      return;
+    }
+
+    if (!this._isConnected) return;
     if (cemi.messageCode !== MESSAGE_CODE_FIELD["L_Data.ind"].CEMI.value) return;
     if (cemi.sourceAddress !== this.destinationAddress) return;
     if (cemi.controlField2?.addressType !== AddressType.INDIVIDUAL) return;
@@ -567,6 +782,7 @@ export class TransportConnection {
       const raw = tpci.getValue();
       if (raw === TPCIType.T_DISCONNECT_PDU) {
         this._remoteDisconnected = true;
+        this.clearPendingDataConWaiter();
         void this.disconnect(false, "remote_disconnect");
         return;
       }
@@ -608,23 +824,23 @@ export class TransportConnection {
     if (rxSeq === this.rxSequence) {
       this.rxSequence = (this.rxSequence + 1) & 0x0f;
       const ackCemi = buildTAckReq(this.sourceAddress, this.destinationAddress, rxSeq);
-      void this.service.send(ackCemi).catch(() => {});
+      const ackTpciRaw = (TPCIType.T_ACK_PDU & 0xc3) | ((rxSeq & 0x0f) << 2);
 
       let apdu: APDU | null = tpdu.apdu;
+      let matchedSyncWaiter: NonNullable<TransportConnection["pendingRawSyncResWaiter"]> | null = null;
+      let matchedResponseWaiter: NonNullable<TransportConnection["pendingResponseWaiter"]> | null = null;
 
       // Handle connected KNX Data Secure frames if service.dataSecure did not already unwrap them
       if (apdu && apdu.apci.value === APCI_DATA_SECURE) {
         const hdr = parseSecureAsduHeader(apdu.data);
         if (hdr.valid && hdr.service === SecureAlService.S_A_SYNC_RES) {
           if (this.pendingRawSyncResWaiter) {
-            const waiter = this.pendingRawSyncResWaiter;
-            clearTimeout(waiter.timer);
+            matchedSyncWaiter = this.pendingRawSyncResWaiter;
+            clearTimeout(matchedSyncWaiter.timer);
             this.pendingRawSyncResWaiter = null;
-            waiter.resolve(cemi);
           }
-          return;
-        }
-        if (this.dataSecure) {
+          apdu = null;
+        } else if (this.dataSecure) {
           const explicitKey =
             this.dataSecure.key !== undefined
               ? Buffer.isBuffer(this.dataSecure.key)
@@ -634,24 +850,45 @@ export class TransportConnection {
           const unwrapped = this.dataSecure.manager.unwrapCemi(cemi, { key: explicitKey });
           if (!unwrapped.plainCemi || !("TPDU" in unwrapped.plainCemi)) {
             // 03_03_07 §5.5.5.2 Error handling 1: failed security check does NOT close TL connection
-            return;
+            apdu = null;
+          } else {
+            apdu = unwrapped.plainCemi.TPDU.apdu;
           }
-          apdu = unwrapped.plainCemi.TPDU.apdu;
         } else {
-          return;
+          apdu = null;
         }
       }
 
-      if (this.pendingResponseWaiter && apdu) {
+      // Detach matching waiter synchronously BEFORE awaiting T_ACK's L_Data.con so a remote
+      // T_Disconnect arriving immediately after the response cannot reject an already-received reply.
+      if (!matchedSyncWaiter && this.pendingResponseWaiter && apdu) {
         const expected = this.pendingResponseWaiter.expectedApci;
         const rawApci = apdu.apci.value;
         const baseFourBitApci = APCIEnum[rawApci] === undefined ? rawApci & 0x03c0 : rawApci;
         if (expected.includes(rawApci) || expected.includes(baseFourBitApci)) {
-          const waiter = this.pendingResponseWaiter;
-          if (waiter.timer) clearTimeout(waiter.timer);
+          matchedResponseWaiter = this.pendingResponseWaiter;
+          if (matchedResponseWaiter.timer) clearTimeout(matchedResponseWaiter.timer);
           this.pendingResponseWaiter = null;
-          waiter.resolve(apdu);
         }
+      }
+
+      const deliver = () => {
+        if (matchedSyncWaiter) {
+          matchedSyncWaiter.resolve(cemi);
+        } else if (matchedResponseWaiter && apdu) {
+          matchedResponseWaiter.resolve(apdu);
+        }
+      };
+
+      if (this.waitForDataCon) {
+        // 03_03_04 §5.5.2.1 (A2 -> E23) & 03_08_04 §2.1: await L_Data.con of T_ACK before resolving
+        // so the caller's next T_Data_Connected or T_Disconnect does not collide with T_ACK in the gateway TX buffer.
+        void this.sendWithOptionalDataCon(ackCemi, ackTpciRaw, Math.min(this.dataConTimeoutMs, 500))
+          .catch(() => undefined)
+          .finally(deliver);
+      } else {
+        void this.service.send(ackCemi).catch(() => {});
+        deliver();
       }
     } else if (rxSeq === ((this.rxSequence - 1 + 16) & 0x0f)) {
       // Duplicate T_Data_Connected from remote -> re-send T_ACK without reprocessing (03_03_04 §5.4)

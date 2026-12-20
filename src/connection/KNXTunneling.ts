@@ -167,6 +167,13 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
   }
 
   /**
+   * Link-layer KNXnet/IP Tunnelling servers echo `L_Data.con` (`0x2E`) for each `L_Data.req` (`03_08_04` §2.2.1 / §2.5).
+   */
+  public override get supportsDataConfirmation(): boolean {
+    return this.options.connectionType !== ConnectionType.DEVICE_MGMT_CONNECTION;
+  }
+
+  /**
    * Dispatches the transition to start the connection process.
    * Resolves when connected, rejects if connection fails or times out.
    */

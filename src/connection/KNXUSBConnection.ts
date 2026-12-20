@@ -234,6 +234,13 @@ export class KNXUSBConnection extends KNXService<KNXUSBOptions> {
     return this.supportedEmiType;
   }
 
+  /**
+   * KNX USB interfaces (cEMI / EMI1 / EMI2) echo `L_Data.con` (`0x2E`) for each `L_Data.req` (`03_06_03`).
+   */
+  public override get supportsDataConfirmation(): boolean {
+    return true;
+  }
+
   async connect(): Promise<void> {
     if (this.fsm.state === KNXUSBState.CONNECTED) return;
 
