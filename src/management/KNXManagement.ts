@@ -82,7 +82,12 @@ import {
   PropertyValueWriteParams,
   RestartEraseCode,
 } from "./apduBuilders";
-import { TransportConnection, TransportDataSecureOptions } from "./TransportConnection";
+import {
+  TransportCloseReason,
+  TransportConnection,
+  TransportConnectionError,
+  TransportDataSecureOptions,
+} from "./TransportConnection";
 import {
   KnxDataSecure,
   KNXDataSecureOptions,
@@ -646,6 +651,14 @@ export class KNXManagementSession {
     return this.connection.isConnected;
   }
 
+  public get remoteDisconnected(): boolean {
+    return this.connection.remoteDisconnected;
+  }
+
+  public get closeReason(): TransportCloseReason | null {
+    return this.connection.closeReason;
+  }
+
   /**
    * Closes the underlying `TransportConnection` (`DM_Disconnect_RCo`).
    */
@@ -931,8 +944,12 @@ export class KNXManagementSession {
       if (resp.count > 0 && resp.data.length >= 1) {
         return (resp.data.readUInt8(0) & 0x01) !== 0;
       }
-    } catch {
-      // Fallback to BCU memory 0x0060
+    } catch (err) {
+      // Only fall back to BCU memory 0x0060 if the TransportConnection is still alive.
+      // Otherwise rethrow the original TransportConnectionError instead of masking it with NOT_CONNECTED.
+      if (!this.connection.isConnected) {
+        throw err;
+      }
     }
     const mem = await this.readMemory(0x0060, 1);
     return mem.length >= 1 && (mem.readUInt8(0) & 0x01) !== 0;
@@ -953,8 +970,13 @@ export class KNXManagementSession {
         data: Buffer.from([enabled ? 0x01 : 0x00]),
       });
       return;
-    } catch {
-      // Fallback to BCU memory 0x0060 per 03_05_02 §3.13.2
+    } catch (err) {
+      // Only fall back to BCU memory 0x0060 per 03_05_02 §3.13.2 if the TransportConnection is still connected
+      // (e.g. device rejected PID_PROG_MODE with count=0 or BCU1 ignored A_PropertyValue_Write).
+      // If the connection closed (T_Disconnect / T_ACK_TIMEOUT), surface the real cause immediately.
+      if (!this.connection.isConnected) {
+        throw err;
+      }
     }
     const current = await this.readMemory(0x0060, 1);
     const baseByte = current.length >= 1 ? current.readUInt8(0) & 0x7e : 0x60;
@@ -978,8 +1000,11 @@ export class KNXManagementSession {
       if (prop.count > 0 && prop.data.length >= 1) {
         return prop.data.readUInt8(0);
       }
-    } catch {
-      // Fallback to ADC channel 4 per DMP_PeiTypeRead_RCo_ADC (03_05_02 §3.15.2)
+    } catch (err) {
+      // Fallback to ADC channel 4 per DMP_PeiTypeRead_RCo_ADC (03_05_02 §3.15.2) only while connected
+      if (!this.connection.isConnected) {
+        throw err;
+      }
     }
     const adc = await this.readAdc(4, 1);
     if (adc.readCount === 0) {
@@ -1509,7 +1534,8 @@ export class KNXManagementSession {
           method: "property_table",
         };
       }
-    } catch {
+    } catch (err) {
+      if (!this.connection.isConnected) throw err;
       // Fall through to PID_TABLE_REFERENCE
     }
 
@@ -1533,7 +1559,8 @@ export class KNXManagementSession {
           };
         }
       }
-    } catch {
+    } catch (err) {
+      if (!this.connection.isConnected) throw err;
       // Fall through to fixed memory
     }
 
@@ -1551,7 +1578,8 @@ export class KNXManagementSession {
             mask15Bit = true;
           }
         }
-      } catch {
+      } catch (err) {
+        if (!this.connection.isConnected) throw err;
         // Default to 0x0116
       }
 
@@ -1562,7 +1590,8 @@ export class KNXManagementSession {
         method: "fixed_memory",
         tableAddress: baseAddr,
       };
-    } catch {
+    } catch (err) {
+      if (!this.connection.isConnected) throw err;
       // Fall through to Link Services
     }
 
@@ -3348,8 +3377,30 @@ export class KNXManagement {
     return this.withSession(individualAddress, (s) => s.readProgrammingMode());
   }
 
-  public async setProgrammingMode(individualAddress: string, enabled: boolean): Promise<void> {
-    return this.withSession(individualAddress, (s) => s.setProgrammingMode(enabled));
+  public async setProgrammingMode(
+    individualAddress: string,
+    enabled: boolean,
+    options: { verifyBroadcastOnDisconnect?: boolean; broadcastVerifyTimeoutMs?: number } = {},
+  ): Promise<void> {
+    try {
+      return await this.withSession(individualAddress, (s) => s.setProgrammingMode(enabled));
+    } catch (err) {
+      const verifyBroadcast =
+        (options.verifyBroadcastOnDisconnect ?? true) && individualAddress !== "15.15.255";
+      if (
+        verifyBroadcast &&
+        err instanceof TransportConnectionError &&
+        err.ackReceived &&
+        (err.code === "REMOTE_DISCONNECT" || err.code === "RESPONSE_TIMEOUT" || err.code === "INACTIVITY_TIMEOUT")
+      ) {
+        const { addresses } = await this.readProgrammingModeDevices(options.broadcastVerifyTimeoutMs ?? 700);
+        const isOn = addresses.includes(individualAddress);
+        if ((enabled && isOn) || (!enabled && !isOn)) {
+          return;
+        }
+      }
+      throw err;
+    }
   }
 
   public async readPeiType(individualAddress: string): Promise<number> {

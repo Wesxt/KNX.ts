@@ -13,6 +13,55 @@ import type { KnxDataSecure } from "../security/KnxDataSecure";
 import { APCI_DATA_SECURE, parseSecureAsduHeader, SecureAlService } from "../security/KnxDataSecureCcm";
 import { buildConnectedLDataReq, buildTAckReq, buildTConnectReq, buildTDisconnectReq } from "./apduBuilders";
 
+export type TransportErrorCode =
+  | "NOT_CONNECTED"
+  | "REMOTE_DISCONNECT"
+  | "LOCAL_DISCONNECT"
+  | "INACTIVITY_TIMEOUT"
+  | "T_ACK_TIMEOUT"
+  | "T_NAK"
+  | "RESPONSE_TIMEOUT"
+  | "SYNC_TIMEOUT";
+
+export type TransportCloseReason =
+  | "remote_disconnect"
+  | "inactivity_timeout"
+  | "ack_retries_exhausted"
+  | "local_close";
+
+/**
+ * Typed Transport Layer error thrown by {@link TransportConnection}.
+ *
+ * Exposes `code`, `remoteDisconnected`, and `ackReceived` so callers can reliably distinguish
+ * between an unreachable/filtered device (`T_ACK_TIMEOUT`, `ackReceived: false`), a device that
+ * received the frame and closed the session (`REMOTE_DISCONNECT`, `ackReceived: true`), or a
+ * device that acknowledged the telegram without sending an application response (`RESPONSE_TIMEOUT`).
+ */
+export class TransportConnectionError extends Error {
+  public readonly code: TransportErrorCode;
+  public readonly destinationAddress: string;
+  public readonly remoteDisconnected: boolean;
+  public readonly ackReceived: boolean;
+
+  constructor(
+    code: TransportErrorCode,
+    destinationAddress: string,
+    message: string,
+    options?: {
+      cause?: unknown;
+      remoteDisconnected?: boolean;
+      ackReceived?: boolean;
+    },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "TransportConnectionError";
+    this.code = code;
+    this.destinationAddress = destinationAddress;
+    this.remoteDisconnected = options?.remoteDisconnected ?? code === "REMOTE_DISCONNECT";
+    this.ackReceived = options?.ackReceived ?? false;
+  }
+}
+
 export interface TransportDataSecureOptions {
   /** {@link KnxDataSecure} manager holding keys and sequence numbers. */
   manager: KnxDataSecure;
@@ -58,6 +107,7 @@ export class TransportConnection {
   private rxSequence: number = 0;
   private _isConnected: boolean = false;
   private _remoteDisconnected: boolean = false;
+  private _closeReason: TransportCloseReason | null = null;
   private connectionTimer: NodeJS.Timeout | null = null;
   private indicationHandler: ((cemi: CEMIInstance) => void) | null = null;
 
@@ -69,9 +119,10 @@ export class TransportConnection {
 
   private pendingResponseWaiter: {
     expectedApci: (APCIEnum | number)[];
+    ackReceived: boolean;
     resolve: (apdu: APDU) => void;
     reject: (err: Error) => void;
-    timer: NodeJS.Timeout;
+    timer: NodeJS.Timeout | null;
   } | null = null;
 
   private pendingRawSyncResWaiter: {
@@ -102,6 +153,10 @@ export class TransportConnection {
     return this._remoteDisconnected;
   }
 
+  public get closeReason(): TransportCloseReason | null {
+    return this._closeReason;
+  }
+
   public get currentTxSequence(): number {
     return this.txSequence;
   }
@@ -118,6 +173,7 @@ export class TransportConnection {
     this.txSequence = 0;
     this.rxSequence = 0;
     this._remoteDisconnected = false;
+    this._closeReason = null;
 
     this.indicationHandler = (cemi: CEMIInstance) => this.onIndication(cemi);
     this.service.on("indication", this.indicationHandler);
@@ -140,7 +196,7 @@ export class TransportConnection {
   public async syncDataSecure(): Promise<void> {
     if (!this.dataSecure) return;
     if (!this.isConnected) {
-      throw new Error(`TransportConnection to ${this.destinationAddress} is not connected`);
+      throw this.createNotConnectedError();
     }
 
     await this.dataSecure.manager.syncSequenceNumber(this.service, this.destinationAddress, {
@@ -177,7 +233,14 @@ export class TransportConnection {
             const timer = setTimeout(() => {
               if (this.pendingRawSyncResWaiter) {
                 this.pendingRawSyncResWaiter = null;
-                reject(new Error(`Timeout waiting for connected S-A_Sync_Res from ${this.destinationAddress}`));
+                reject(
+                  new TransportConnectionError(
+                    "SYNC_TIMEOUT",
+                    this.destinationAddress,
+                    `Timeout waiting for connected S-A_Sync_Res from ${this.destinationAddress}`,
+                    { ackReceived: true },
+                  ),
+                );
               }
             }, timeoutMs);
             this.pendingRawSyncResWaiter = { resolve, reject, timer };
@@ -197,7 +260,7 @@ export class TransportConnection {
     expectedResponseApci: APCIEnum | number | (APCIEnum | number)[],
   ): Promise<APDU> {
     if (!this.isConnected) {
-      throw new Error(`TransportConnection to ${this.destinationAddress} is not connected`);
+      throw this.createNotConnectedError();
     }
 
     const seq = this.txSequence;
@@ -220,25 +283,26 @@ export class TransportConnection {
 
     const expectedArray = Array.isArray(expectedResponseApci) ? expectedResponseApci : [expectedResponseApci];
 
-    // Prepare the response waiter BEFORE sending so we never miss a fast response arriving right after T_ACK
-    let responseWaiterTimer: NodeJS.Timeout | null = null;
-    const responsePromise = new Promise<APDU>((resolve, reject) => {
-      responseWaiterTimer = setTimeout(
-        () => {
-          if (this.pendingResponseWaiter) {
-            this.pendingResponseWaiter = null;
-            reject(new Error(`Timeout waiting for response from ${this.destinationAddress}`));
-          }
-        },
-        this.ackTimeoutMs * (this.maxRetries + 1) + this.responseTimeoutMs,
-      );
+    // Register the response waiter BEFORE sending so we never miss a fast response arriving right after T_ACK.
+    // Start the responseTimeoutMs timer only AFTER T_ACK arrives so it fires before the 6 s inactivity timer.
+    let responseSettled = false;
+    let waiterRef!: NonNullable<TransportConnection["pendingResponseWaiter"]>;
 
-      this.pendingResponseWaiter = {
+    const responsePromise = new Promise<APDU>((resolve, reject) => {
+      waiterRef = {
         expectedApci: expectedArray,
-        resolve,
-        reject,
-        timer: responseWaiterTimer,
+        ackReceived: false,
+        timer: null,
+        resolve: (apdu: APDU) => {
+          responseSettled = true;
+          resolve(apdu);
+        },
+        reject: (err: Error) => {
+          responseSettled = true;
+          reject(err);
+        },
       };
+      this.pendingResponseWaiter = waiterRef;
     });
     // Prevent unhandled rejection if ACK fails first
     responsePromise.catch(() => {});
@@ -246,10 +310,28 @@ export class TransportConnection {
     try {
       await this.sendWithAckRetry(reqCemi, seq);
       this.txSequence = (this.txSequence + 1) & 0x0f;
+      waiterRef.ackReceived = true;
+
+      if (!responseSettled && this.pendingResponseWaiter === waiterRef) {
+        waiterRef.timer = setTimeout(() => {
+          if (this.pendingResponseWaiter === waiterRef) {
+            this.pendingResponseWaiter = null;
+            waiterRef.reject(
+              new TransportConnectionError(
+                "RESPONSE_TIMEOUT",
+                this.destinationAddress,
+                `Timeout waiting for response from ${this.destinationAddress}`,
+                { ackReceived: true },
+              ),
+            );
+          }
+        }, this.responseTimeoutMs);
+      }
+
       return await responsePromise;
     } catch (err) {
-      if (this.pendingResponseWaiter) {
-        clearTimeout(this.pendingResponseWaiter.timer);
+      if (this.pendingResponseWaiter === waiterRef) {
+        if (waiterRef.timer) clearTimeout(waiterRef.timer);
         this.pendingResponseWaiter = null;
       }
       throw err;
@@ -267,7 +349,7 @@ export class TransportConnection {
     isShort: boolean = false,
   ): Promise<void> {
     if (!this.isConnected) {
-      throw new Error(`TransportConnection to ${this.destinationAddress} is not connected`);
+      throw this.createNotConnectedError();
     }
 
     const seq = this.txSequence;
@@ -298,7 +380,7 @@ export class TransportConnection {
    */
   public async sendRestartAndAbort(cemi: CEMIInstance): Promise<void> {
     if (!this.isConnected) {
-      throw new Error(`TransportConnection to ${this.destinationAddress} is not connected`);
+      throw this.createNotConnectedError();
     }
     const outCemi = this.dataSecure
       ? this.dataSecure.manager.wrapCemi(cemi, {
@@ -309,13 +391,16 @@ export class TransportConnection {
         })
       : cemi;
     await this.service.send(outCemi);
-    await this.disconnect(false);
+    await this.disconnect(false, "local_close");
   }
 
   /**
    * Closes the Transport Layer connection. When `sendDisconnectPdu` is true (default), transmits T_Disconnect.
    */
-  public async disconnect(sendDisconnectPdu: boolean = true): Promise<void> {
+  public async disconnect(
+    sendDisconnectPdu: boolean = true,
+    reason: TransportCloseReason = "local_close",
+  ): Promise<void> {
     this.clearTimers();
 
     if (this.indicationHandler) {
@@ -325,29 +410,86 @@ export class TransportConnection {
 
     const wasConnected = this._isConnected;
     this._isConnected = false;
+    if (this._closeReason === null) {
+      this._closeReason = this._remoteDisconnected ? "remote_disconnect" : reason;
+    }
+
+    const closeCode: TransportErrorCode =
+      this._closeReason === "remote_disconnect"
+        ? "REMOTE_DISCONNECT"
+        : this._closeReason === "inactivity_timeout"
+          ? "INACTIVITY_TIMEOUT"
+          : "LOCAL_DISCONNECT";
+
+    const closeLabel =
+      closeCode === "REMOTE_DISCONNECT"
+        ? `Remote device ${this.destinationAddress} sent T_Disconnect`
+        : closeCode === "INACTIVITY_TIMEOUT"
+          ? `Transport connection to ${this.destinationAddress} closed due to inactivity timeout`
+          : `Transport connection to ${this.destinationAddress} closed`;
 
     if (this.pendingAckWaiter) {
       const waiter = this.pendingAckWaiter;
       this.pendingAckWaiter = null;
-      waiter.reject(new Error("Transport connection closed while waiting for T_ACK"));
+      waiter.reject(
+        new TransportConnectionError(
+          closeCode,
+          this.destinationAddress,
+          `${closeLabel} while waiting for T_ACK`,
+          { remoteDisconnected: this._remoteDisconnected, ackReceived: false },
+        ),
+      );
     }
     if (this.pendingResponseWaiter) {
       const waiter = this.pendingResponseWaiter;
-      clearTimeout(waiter.timer);
+      if (waiter.timer) clearTimeout(waiter.timer);
       this.pendingResponseWaiter = null;
-      waiter.reject(new Error("Transport connection closed while waiting for response"));
+      waiter.reject(
+        new TransportConnectionError(
+          closeCode,
+          this.destinationAddress,
+          `${closeLabel} while waiting for response`,
+          {
+            remoteDisconnected: this._remoteDisconnected,
+            ackReceived: waiter.ackReceived,
+          },
+        ),
+      );
     }
     if (this.pendingRawSyncResWaiter) {
       const waiter = this.pendingRawSyncResWaiter;
       clearTimeout(waiter.timer);
       this.pendingRawSyncResWaiter = null;
-      waiter.reject(new Error("Transport connection closed while waiting for S-A_Sync_Res"));
+      waiter.reject(
+        new TransportConnectionError(
+          closeCode,
+          this.destinationAddress,
+          `${closeLabel} while waiting for S-A_Sync_Res`,
+          { remoteDisconnected: this._remoteDisconnected, ackReceived: false },
+        ),
+      );
     }
 
     if (wasConnected && sendDisconnectPdu && !this._remoteDisconnected) {
       const discCemi = buildTDisconnectReq(this.sourceAddress, this.destinationAddress);
       await this.service.send(discCemi);
     }
+  }
+
+  private createNotConnectedError(): TransportConnectionError {
+    if (this._remoteDisconnected || this._closeReason === "remote_disconnect") {
+      return new TransportConnectionError(
+        "REMOTE_DISCONNECT",
+        this.destinationAddress,
+        `TransportConnection to ${this.destinationAddress} was closed by remote T_Disconnect`,
+        { remoteDisconnected: true },
+      );
+    }
+    return new TransportConnectionError(
+      "NOT_CONNECTED",
+      this.destinationAddress,
+      `TransportConnection to ${this.destinationAddress} is not connected`,
+    );
   }
 
   private async sendWithAckRetry(reqCemi: CEMIInstance, seq: number): Promise<void> {
@@ -358,7 +500,14 @@ export class TransportConnection {
         const timer = setTimeout(() => {
           if (this.pendingAckWaiter) {
             this.pendingAckWaiter = null;
-            reject(new Error(`T_ACK timeout for seq ${seq}`));
+            reject(
+              new TransportConnectionError(
+                "T_ACK_TIMEOUT",
+                this.destinationAddress,
+                `T_ACK timeout for seq ${seq}`,
+                { ackReceived: false },
+              ),
+            );
           }
         }, this.ackTimeoutMs);
 
@@ -386,10 +535,14 @@ export class TransportConnection {
         }
         repCount++;
         if (repCount > this.maxRetries) {
-          await this.disconnect(true);
-          throw new Error(
+          await this.disconnect(true, "ack_retries_exhausted");
+          const code: TransportErrorCode =
+            err instanceof TransportConnectionError && err.code === "T_NAK" ? "T_NAK" : "T_ACK_TIMEOUT";
+          throw new TransportConnectionError(
+            code,
+            this.destinationAddress,
             `Transport Layer T_Data_Connected failed after ${this.maxRetries} retries to ${this.destinationAddress}: ${err?.message ?? err}`,
-            { cause: err },
+            { cause: err, ackReceived: false },
           );
         }
       }
@@ -414,13 +567,16 @@ export class TransportConnection {
       const raw = tpci.getValue();
       if (raw === TPCIType.T_DISCONNECT_PDU) {
         this._remoteDisconnected = true;
-        void this.disconnect(false);
+        void this.disconnect(false, "remote_disconnect");
         return;
       }
       const ctrlType = raw & 0xc3;
       const seq = tpci.sequenceNumber;
       if (ctrlType === TPCIType.T_ACK_PDU) {
         if (this.pendingAckWaiter && this.pendingAckWaiter.expectedSeq === seq) {
+          if (this.pendingResponseWaiter) {
+            this.pendingResponseWaiter.ackReceived = true;
+          }
           const waiter = this.pendingAckWaiter;
           this.pendingAckWaiter = null;
           waiter.resolve();
@@ -431,7 +587,14 @@ export class TransportConnection {
         if (this.pendingAckWaiter && this.pendingAckWaiter.expectedSeq === seq) {
           const waiter = this.pendingAckWaiter;
           this.pendingAckWaiter = null;
-          waiter.reject(new Error(`Received T_NAK for seq ${seq}`));
+          waiter.reject(
+            new TransportConnectionError(
+              "T_NAK",
+              this.destinationAddress,
+              `Received T_NAK for seq ${seq}`,
+              { ackReceived: false },
+            ),
+          );
         }
         return;
       }
@@ -485,7 +648,7 @@ export class TransportConnection {
         const baseFourBitApci = APCIEnum[rawApci] === undefined ? rawApci & 0x03c0 : rawApci;
         if (expected.includes(rawApci) || expected.includes(baseFourBitApci)) {
           const waiter = this.pendingResponseWaiter;
-          clearTimeout(waiter.timer);
+          if (waiter.timer) clearTimeout(waiter.timer);
           this.pendingResponseWaiter = null;
           waiter.resolve(apdu);
         }
@@ -504,7 +667,7 @@ export class TransportConnection {
     this.connectionTimer = setTimeout(() => {
       this.connectionTimer = null;
       if (this._isConnected) {
-        void this.disconnect(true);
+        void this.disconnect(true, "inactivity_timeout");
       }
     }, this.connectionTimeoutMs);
   }

@@ -24,6 +24,7 @@ import {
   RunEvent,
   RunState,
 } from "../src/management/KNXManagement";
+import { TransportConnectionError } from "../src/management/TransportConnection";
 
 class MockKNXBusService extends KNXService {
   public sentFrames: CEMIInstance[] = [];
@@ -928,5 +929,149 @@ describe("Full KNXManagement Stack (03_05_02, 03_03_07, 03_08_03)", () => {
     expect(res42.method).toBe("fixed_memory");
     expect(res42.tableAddress).toBe(0x0116);
     expect(res42.groupAddresses).toEqual(["4/2/1"]);
+  });
+
+  test("setProgrammingMode exposes typed TransportConnectionError on remote T_Disconnect and verifies via broadcast", async () => {
+    const bus = new MockKNXBusService("1.1.250");
+    const mgmt = new KNXManagement(bus, {
+      minFrameDelayMs: 0,
+      ackTimeoutMs: 40,
+      responseTimeoutMs: 60,
+      connectionTimeoutMs: 500,
+      maxRetries: 1,
+    });
+
+    let progModeActive = false;
+
+    bus.setResponder((cemi) => {
+      const anyCemi = cemi as any;
+      const tpdu = anyCemi.TPDU ?? anyCemi.tpdu;
+      const tpci = tpdu?.tpci;
+      const apdu: APDU = tpdu?.apdu;
+      const dst = anyCemi.destinationAddress;
+
+      // Broadcast A_IndividualAddress_Read
+      if (dst === "0/0/0" && apdu?.apci?.value === APCIEnum.A_IndividualAddress_Read_Protocol_Data_Unit) {
+        if (progModeActive) {
+          bus.injectIndication(
+            makeLDataInd(
+              "1.1.2",
+              "0/0/0",
+              TPCIType.T_DATA_BROADCAST_PDU,
+              APCIEnum.A_IndividualAddress_Response_Protocol_Data_Unit,
+              Buffer.from([0x00]),
+              true,
+              true,
+            ),
+          );
+        }
+        return;
+      }
+
+      if (dst !== "1.1.2" || tpci?.dataControlFlag || !tpci?.numberedFlag) return;
+
+      // Device ACKs A_PropertyValue_Write(PID_PROG_MODE), turns ProgMode ON, then immediately drops T_Disconnect
+      const seq = tpci.sequenceNumber;
+      bus.injectIndication(makeLDataInd("1.1.2", "1.1.250", TPCIType.T_ACK_PDU | (seq << 2)));
+      if (apdu.apci.value === APCIEnum.A_PropertyValue_Write_Protocol_Data_Unit) {
+        progModeActive = apdu.data.readUInt8(4) !== 0;
+        setTimeout(() => {
+          bus.injectIndication(makeLDataInd("1.1.2", "1.1.250", TPCIType.T_DISCONNECT_PDU));
+        }, 5);
+      }
+    });
+
+    // 1. Direct session.setProgrammingMode surfaces REMOTE_DISCONNECT (not NOT_CONNECTED) with ackReceived=true
+    let caught: unknown;
+    try {
+      await mgmt.withSession("1.1.2", (s) => s.setProgrammingMode(true));
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TransportConnectionError);
+    const tcErr = caught as TransportConnectionError;
+    expect(tcErr.code).toBe("REMOTE_DISCONNECT");
+    expect(tcErr.remoteDisconnected).toBe(true);
+    expect(tcErr.ackReceived).toBe(true);
+    expect(progModeActive).toBe(true);
+
+    // 2. High-level mgmt.setProgrammingMode verifies via broadcast and resolves cleanly
+    progModeActive = false;
+    await expect(
+      mgmt.setProgrammingMode("1.1.2", true, { broadcastVerifyTimeoutMs: 40 }),
+    ).resolves.toBeUndefined();
+    expect(progModeActive).toBe(true);
+
+    // 3. Unreachable device surfaces T_ACK_TIMEOUT (not NOT_CONNECTED) with ackReceived=false
+    let timeoutErr: unknown;
+    try {
+      await mgmt.withSession("1.1.99", (s) => s.setProgrammingMode(true));
+    } catch (err) {
+      timeoutErr = err;
+    }
+    expect(timeoutErr).toBeInstanceOf(TransportConnectionError);
+    expect((timeoutErr as TransportConnectionError).code).toBe("T_ACK_TIMEOUT");
+    expect((timeoutErr as TransportConnectionError).ackReceived).toBe(false);
+    expect((timeoutErr as TransportConnectionError).remoteDisconnected).toBe(false);
+  });
+
+  test("responseTimeoutMs fires before inactivity timeout while keeping session alive for BCU1 0x0060 fallback", async () => {
+    const bus = new MockKNXBusService("1.1.250");
+    const mgmt = new KNXManagement(bus, {
+      minFrameDelayMs: 0,
+      ackTimeoutMs: 40,
+      responseTimeoutMs: 40,
+      connectionTimeoutMs: 500,
+      maxRetries: 1,
+    });
+
+    let remoteRxSeq = 0;
+    let mem0060 = 0x60;
+
+    bus.setResponder((cemi) => {
+      const anyCemi = cemi as any;
+      const tpdu = anyCemi.TPDU ?? anyCemi.tpdu;
+      const tpci = tpdu?.tpci;
+      const apdu: APDU = tpdu?.apdu;
+      const dst = anyCemi.destinationAddress;
+
+      if (tpci?.dataControlFlag) {
+        if (tpci.getValue() === TPCIType.T_CONNECT_PDU) remoteRxSeq = 0;
+        return;
+      }
+      if (dst !== "1.1.50" || !tpci?.numberedFlag) return;
+
+      const seq = tpci.sequenceNumber;
+      bus.injectIndication(makeLDataInd("1.1.50", "1.1.250", TPCIType.T_ACK_PDU | (seq << 2)));
+
+      const rawApci = apdu.apci.value;
+      const base4Bit = APCIEnum[rawApci] === undefined ? rawApci & 0x03c0 : rawApci;
+
+      // BCU1 ignores A_PropertyValue_Write silently (no A_PropertyValue_Response), but handles A_Memory_Read/Write
+      if (base4Bit === APCIEnum.A_Memory_Read_Protocol_Data_Unit) {
+        const txSeq = remoteRxSeq;
+        remoteRxSeq = (remoteRxSeq + 1) & 0x0f;
+        setTimeout(() => {
+          bus.injectIndication(
+            makeLDataInd(
+              "1.1.50",
+              "1.1.250",
+              TPCIType.T_DATA_CONNECTED_PDU | (txSeq << 2),
+              APCIEnum.A_Memory_Response_Protocol_Data_Unit | 1,
+              Buffer.concat([apdu.data.subarray(0, 2), Buffer.from([mem0060])]),
+              false,
+            ),
+          );
+        }, 5);
+      } else if (base4Bit === APCIEnum.A_Memory_Write_Protocol_Data_Unit) {
+        mem0060 = apdu.data.readUInt8(2);
+      }
+    });
+
+    await mgmt.withSession("1.1.50", async (session) => {
+      await session.setProgrammingMode(true);
+      expect(session.isConnected).toBe(true);
+    });
+    expect(mem0060 & 0x01).toBe(1);
   });
 });
