@@ -31,6 +31,7 @@ import { deriveEts6ZipPassword, ZipReader } from "../programming/ZipReader";
 import { ZipEntryEncryptionOptions, ZipWriter } from "../programming/ZipWriter";
 import { KnxKeyring } from "../security/KnxKeyring";
 import { parseKey16 } from "../security/KnxSecureKeys";
+import { mergeCatalogSections, mergeHardwareEntries, mergeManufacturerContainerXml } from "./KnxCatalogMerge";
 import {
   compareProjectDeviceWithBus,
   ComputeAuthorizedSendersOptions,
@@ -63,7 +64,6 @@ import {
   buildDefaultMasterData,
   formatGroupAddressByStyle,
   GroupAddressCsvExportOptions,
-  mergeManufacturerContainerXml,
   parseGroupAddressToInt,
   serializeGroupAddressesCsv,
   serializeGroupAddressesExportXml,
@@ -2312,14 +2312,9 @@ export class KnxProject {
       if (/^Hardware\.xml$/i.test(rel)) {
         const incomingXml = prodZip.readEntryText(entry.fileName);
         const parsedHw = parseProjectHardwareXml(incomingXml, mfrId, language ?? this.metadata.loadedLanguage);
-        const existingHwIds = new Set(cat.hardware.map((h) => h.id));
-        for (const hw of parsedHw) {
-          if (!existingHwIds.has(hw.id)) {
-            cat.hardware.push(hw);
-            addedHwCount++;
-            addedProdCount += hw.products.length;
-          }
-        }
+        const { addedHardwareCount, addedProductCount } = mergeHardwareEntries(cat.hardware, parsedHw);
+        addedHwCount += addedHardwareCount;
+        addedProdCount += addedProductCount;
         const prevBuf = this.readArchiveEntryInternal(targetPath);
         if (prevBuf && existed) {
           const merged = mergeManufacturerContainerXml(prevBuf.toString("utf8"), incomingXml, "Hardware", "Hardware");
@@ -2334,10 +2329,7 @@ export class KnxProject {
       } else if (/^Catalog\.xml$/i.test(rel)) {
         const incomingXml = prodZip.readEntryText(entry.fileName);
         const parsedSections = parseProjectCatalogXml(incomingXml, language ?? this.metadata.loadedLanguage);
-        const existingSecIds = new Set(cat.catalogSections.map((s) => s.id));
-        for (const sec of parsedSections) {
-          if (!existingSecIds.has(sec.id)) cat.catalogSections.push(sec);
-        }
+        mergeCatalogSections(cat.catalogSections, parsedSections);
         const prevBuf = this.readArchiveEntryInternal(targetPath);
         if (prevBuf && existed) {
           const merged = mergeManufacturerContainerXml(
