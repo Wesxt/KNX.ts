@@ -9,6 +9,7 @@ import { DeviceConfigSession } from "../programming/DeviceConfigSession";
 import { matchesWhenTest } from "../programming/DynamicEvaluator";
 import type { KNXDeviceProgrammer } from "../programming/KNXDeviceProgrammer";
 import {
+  createKnxProdIconReader,
   guessMimeTypeFromFilename,
   isCouplerMaskVersion,
   KnxProdParser,
@@ -2522,6 +2523,22 @@ export class KnxProject {
         mimeType: b.mimeType ?? guessMimeTypeFromFilename(b.name),
       }));
 
+      const readProjectBaggage = (refIdOrName: string): KnxExtractedBaggage | undefined => {
+        const hit = this.getBaggage(refIdOrName);
+        if (!hit) return undefined;
+        return {
+          id: hit.id,
+          manufacturerId: hit.manufacturerId,
+          targetPath: hit.targetPath,
+          name: hit.name,
+          filename: hit.filename,
+          zipEntryPath: hit.zipEntryPath,
+          mimeType: hit.mimeType,
+          size: hit.size,
+          buffer: hit.buffer,
+        };
+      };
+
       parsedProd = {
         sourceName: this.metadata.sourceFileName ?? this.projectInfo.name,
         manufacturerId: app.manufacturerId,
@@ -2530,21 +2547,8 @@ export class KnxProject {
         applications: [app],
         maskVersions,
         baggages: mfrBaggages,
-        readBaggage: (refIdOrName: string): KnxExtractedBaggage | undefined => {
-          const hit = this.getBaggage(refIdOrName);
-          if (!hit) return undefined;
-          return {
-            id: hit.id,
-            manufacturerId: hit.manufacturerId,
-            targetPath: hit.targetPath,
-            name: hit.name,
-            filename: hit.filename,
-            zipEntryPath: hit.zipEntryPath,
-            mimeType: hit.mimeType,
-            size: hit.size,
-            buffer: hit.buffer,
-          };
-        },
+        readBaggage: readProjectBaggage,
+        readIcon: createKnxProdIconReader(mfrBaggages, readProjectBaggage),
       };
     }
 

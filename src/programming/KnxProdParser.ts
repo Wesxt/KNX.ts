@@ -686,6 +686,116 @@ export function guessMimeTypeFromFilename(filename: string): string {
   }
 }
 
+const IMAGE_MIME_PREFIX = "image/";
+
+/**
+ * Builds a lazy, cached icon reader that resolves `<Enumeration Icon="..." />` names from:
+ * 1. An application's `IconFile` ZIP baggage (e.g. `M-0071_BG-...-icons.2Ezip`), indexed once per ZIP.
+ * 2. Loose image files in manufacturer `Baggages` matching the icon name or filename stem.
+ */
+export function createKnxProdIconReader(
+  baggages: KnxProdBaggageEntry[] | undefined,
+  readBaggage: ((refIdOrName: string) => KnxExtractedBaggage | undefined) | undefined,
+): (iconName: string, iconFileRefId?: string) => KnxExtractedBaggage | undefined {
+  const zipIndexCache = new Map<
+    string,
+    {
+      baggage: KnxExtractedBaggage;
+      zip: ZipReader;
+      entryByKey: Map<string, string>;
+    } | null
+  >();
+
+  const loadIconZip = (iconFileRefId: string) => {
+    if (zipIndexCache.has(iconFileRefId)) {
+      return zipIndexCache.get(iconFileRefId) ?? null;
+    }
+    if (!readBaggage) {
+      zipIndexCache.set(iconFileRefId, null);
+      return null;
+    }
+    const bag = readBaggage(iconFileRefId);
+    if (!bag || bag.buffer.length < 4) {
+      zipIndexCache.set(iconFileRefId, null);
+      return null;
+    }
+    try {
+      const zip = ZipReader.fromBuffer(bag.buffer);
+      const entryByKey = new Map<string, string>();
+      for (const entry of zip.listEntries()) {
+        if (entry.isDirectory) continue;
+        const base = path.posix.basename(entry.fileName);
+        if (!base) continue;
+        const baseLower = base.toLowerCase();
+        const stemLower = baseLower.replace(/\.[^.]+$/, "");
+        const isImg = guessMimeTypeFromFilename(base).startsWith(IMAGE_MIME_PREFIX);
+        if (!entryByKey.has(baseLower) || isImg) {
+          entryByKey.set(baseLower, entry.fileName);
+        }
+        if (stemLower && (!entryByKey.has(stemLower) || isImg)) {
+          entryByKey.set(stemLower, entry.fileName);
+        }
+      }
+      const loaded = { baggage: bag, zip, entryByKey };
+      zipIndexCache.set(iconFileRefId, loaded);
+      return loaded;
+    } catch {
+      zipIndexCache.set(iconFileRefId, null);
+      return null;
+    }
+  };
+
+  return (iconName: string, iconFileRefId?: string): KnxExtractedBaggage | undefined => {
+    const q = iconName.trim();
+    if (!q || !readBaggage) return undefined;
+    const qLower = q.toLowerCase();
+    const qStem = qLower.replace(/\.[^.]+$/, "");
+
+    // 1. Look inside the application's IconFile ZIP archive first (standard ETS convention)
+    if (iconFileRefId) {
+      const archive = loadIconZip(iconFileRefId);
+      if (archive) {
+        const hitName = archive.entryByKey.get(qLower) ?? archive.entryByKey.get(qStem);
+        if (hitName) {
+          try {
+            const buf = archive.zip.readEntryBuffer(hitName);
+            const fname = path.posix.basename(hitName);
+            return {
+              id: q,
+              manufacturerId: archive.baggage.manufacturerId,
+              targetPath: archive.baggage.targetPath,
+              name: fname,
+              filename: fname,
+              zipEntryPath: `${archive.baggage.zipEntryPath}!/${hitName}`,
+              mimeType: guessMimeTypeFromFilename(fname),
+              size: buf.length,
+              buffer: buf,
+            };
+          } catch {
+            // Fall through to loose baggages
+          }
+        }
+      }
+    }
+
+    // 2. Fallback: look for a loose image baggage matching exact filename or stem
+    if (baggages && baggages.length > 0) {
+      const matched = baggages.find((b) => {
+        if (!b.mimeType.startsWith(IMAGE_MIME_PREFIX)) return false;
+        const nameLower = b.name.toLowerCase();
+        return nameLower === qLower || nameLower.replace(/\.[^.]+$/, "") === qStem;
+      });
+      if (matched) {
+        return readBaggage(matched.id);
+      }
+    }
+
+    // 3. Final fallback for custom readBaggage implementations without baggages metadata
+    const direct = readBaggage(q) ?? readBaggage(`${q}.png`) ?? readBaggage(`${q}.svg`);
+    return direct && direct.mimeType.startsWith(IMAGE_MIME_PREFIX) ? direct : undefined;
+  };
+}
+
 /**
  * Parses `M-xxxx/Baggages.xml` into indexed `KnxProdBaggageEntry` metadata.
  */
@@ -915,6 +1025,7 @@ export async function parseApplicationProgramStream(
           maskVersion: parseMaskVersionNumber(maskVersionId),
           name: attrs.Name ?? attrs.Id,
           visibleDescription: attrs.VisibleDescription,
+          ...(attrs.IconFile ? { iconFile: attrs.IconFile } : {}),
           loadProcedureStyle: attrs.LoadProcedureStyle ?? "MergedProcedure",
           peiType: parseIntOpt(attrs.PeiType) ?? 0,
           defaultLanguage: attrs.DefaultLanguage ?? "en-US",
@@ -1232,6 +1343,8 @@ export async function parseApplicationProgramStream(
             id: attrs.Id ?? "",
             text: attrs.Text ?? "",
             value: parseIntOpt(attrs.Value) ?? 0,
+            ...(attrs.Icon ? { icon: attrs.Icon } : {}),
+            ...(attrs.PictureAlignment ? { pictureAlignment: attrs.PictureAlignment } : {}),
             binaryValue: attrs.BinaryValue ? Buffer.from(attrs.BinaryValue, "base64") : undefined,
           });
           return;
@@ -1776,6 +1889,8 @@ export class KnxProdParser {
       };
     };
 
+    const readIcon = createKnxProdIconReader(baggages, readBaggage);
+
     return {
       sourceName,
       manufacturerId,
@@ -1785,6 +1900,7 @@ export class KnxProdParser {
       maskVersions,
       baggages,
       readBaggage,
+      readIcon,
     };
   }
 }

@@ -103,6 +103,10 @@ export interface KnxEnumerationValue {
   id: string;
   text: string;
   value: number;
+  /** Optional icon name from `<Enumeration Icon="..." />` (resolved from `ApplicationProgram.iconFile` or Baggages). */
+  icon?: string;
+  /** Optional ETS picture alignment (`"Left" | "Middle" | "Right" | "Repeat" | "Stretch"`). */
+  pictureAlignment?: string;
   /** Optional raw binary value (Base64 decoded) when `TypeRestriction/@Base="BinaryValue"`. */
   binaryValue?: Buffer;
 }
@@ -444,6 +448,8 @@ export interface KnxApplicationProgram {
   maskVersion: number;
   name: string;
   visibleDescription?: string;
+  /** Optional Baggage RefId from `<ApplicationProgram IconFile="..." />` (ZIP containing `<Enumeration Icon="..." />` images). */
+  iconFile?: string;
   loadProcedureStyle: string;
   peiType: number;
   defaultLanguage: string;
@@ -521,6 +527,8 @@ export interface ParsedKnxProd {
   baggages?: KnxProdBaggageEntry[];
   /** Lazy extractor for baggage files by Baggage `Id`, `zipEntryPath`, or filename. */
   readBaggage?: (refIdOrName: string) => KnxExtractedBaggage | undefined;
+  /** Lazy extractor for `<Enumeration Icon="..." />` assets from `ApplicationProgram.iconFile` ZIP or Baggages. */
+  readIcon?: (iconName: string, iconFileRefId?: string) => KnxExtractedBaggage | undefined;
 }
 
 /**
@@ -1253,6 +1261,10 @@ export interface UiParameterOption {
   id: string;
   value: number;
   label: string;
+  /** Optional icon key from `<Enumeration Icon="..." />`; look up its inline image in `DeviceUiState.icons[option.icon]`. */
+  icon?: string;
+  /** Optional ETS picture alignment (`"Left" | "Middle" | "Right" | "Repeat" | "Stretch"`). */
+  pictureAlignment?: string;
   isBinary?: boolean;
 }
 
@@ -1442,6 +1454,11 @@ export interface DeviceUiState {
   channels: UiChannelNode[];
   parameters: UiParameterField[];
   comObjects: UiComObject[];
+  /**
+   * Inline data-URL map (`iconName` -> `"data:image/png;base64,..."`) for icons referenced by visible
+   * `UiParameterOption.icon` entries, extracted lazily from `ApplicationProgram.iconFile` or manufacturer Baggages.
+   */
+  icons?: Record<string, string>;
   security: {
     isSupportedByApplication: boolean;
     enabled: boolean;

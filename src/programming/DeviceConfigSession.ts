@@ -3,7 +3,7 @@ import { parseKey16 } from "../security/KnxSecureKeys";
 import { KNXHelper } from "../utils/KNXHelper";
 import { DynamicEvaluator, matchesWhenTest, objectSizeToValueTypeCode } from "./DynamicEvaluator";
 import { KNXDeviceProgrammer, KnxProdSource } from "./KNXDeviceProgrammer";
-import { resolveManagementModel } from "./KnxProdParser";
+import { createKnxProdIconReader, resolveManagementModel } from "./KnxProdParser";
 import { LoadProcedureEngine } from "./LoadProcedureEngine";
 import { compileCouplerFilterTable, SystemBCompiler } from "./SystemBCompiler";
 import {
@@ -28,6 +28,7 @@ import {
   GroupObjectSecurityMode,
   KnxApplicationProgram,
   KnxDynamicNode,
+  KnxExtractedBaggage,
   KnxParameterDef,
   KnxParameterRefDef,
   KnxParameterType,
@@ -167,6 +168,9 @@ export class DeviceConfigSession {
   private cachedUiState: DeviceUiState | null = null;
   private cachedUiStateIncludeAccessNone = false;
   private hasInvalidDraftGroupAddress = false;
+  private fallbackIconReader: ((iconName: string, iconFileRefId?: string) => KnxExtractedBaggage | undefined) | null =
+    null;
+  private iconDataUrlCache = new Map<string, string | null>();
 
   constructor(source: KnxProdSource, initialConfig?: DeviceApplicationConfig | SerializedDeviceConfig) {
     const unwrapped = unwrapSource(source);
@@ -364,6 +368,38 @@ export class DeviceConfigSession {
   // ============================================================================
   // Inspection & UI Tree API (100% JSON-Serializable)
   // ============================================================================
+
+  /**
+   * Lazily extracts an icon asset referenced by `<Enumeration Icon="..." />` from the application's
+   * `IconFile` ZIP archive or manufacturer Baggages.
+   */
+  public getIcon(iconName: string): KnxExtractedBaggage | undefined {
+    const key = iconName.trim();
+    if (!key || !this.knxProd) return undefined;
+    if (this.knxProd.readIcon) {
+      return this.knxProd.readIcon(key, this.app.iconFile);
+    }
+    if (!this.fallbackIconReader && this.knxProd.readBaggage) {
+      this.fallbackIconReader = createKnxProdIconReader(this.knxProd.baggages, this.knxProd.readBaggage);
+    }
+    return this.fallbackIconReader?.(key, this.app.iconFile);
+  }
+
+  private resolveIconDataUrl(iconName: string): string | undefined {
+    const key = iconName.trim();
+    if (!key) return undefined;
+    if (this.iconDataUrlCache.has(key)) {
+      return this.iconDataUrlCache.get(key) ?? undefined;
+    }
+    const extracted = this.getIcon(key);
+    if (!extracted || extracted.buffer.length === 0) {
+      this.iconDataUrlCache.set(key, null);
+      return undefined;
+    }
+    const dataUrl = `data:${extracted.mimeType};base64,${extracted.buffer.toString("base64")}`;
+    this.iconDataUrlCache.set(key, dataUrl);
+    return dataUrl;
+  }
 
   /**
    * Returns static catalog metadata (product info, supported languages, table capacities, security capabilities).
@@ -622,12 +658,27 @@ export class DeviceConfigSession {
       if (co.effectiveSecurity !== "plain" && co.groupAddresses.length > 0) secureGoCount++;
     }
 
+    const iconsMap: Record<string, string> = {};
+    let iconCount = 0;
+    for (const param of flatParameters) {
+      if (!param.options) continue;
+      for (const opt of param.options) {
+        if (!opt.icon || opt.icon in iconsMap) continue;
+        const dataUrl = this.resolveIconDataUrl(opt.icon);
+        if (dataUrl) {
+          iconsMap[opt.icon] = dataUrl;
+          iconCount++;
+        }
+      }
+    }
+
     const secEnabled = this.isSecurityActive();
     const state: DeviceUiState = {
       catalog: this.getCatalogSummary(),
       channels,
       parameters: flatParameters,
       comObjects,
+      ...(iconCount > 0 ? { icons: iconsMap } : {}),
       security: {
         isSupportedByApplication: this.app.isSecureEnabled,
         enabled: secEnabled,
@@ -704,6 +755,8 @@ export class DeviceConfigSession {
             id: e.id,
             value: e.value,
             label: this.translate(e.id, "Text", e.text),
+            ...(e.icon ? { icon: e.icon } : {}),
+            ...(e.pictureAlignment ? { pictureAlignment: e.pictureAlignment } : {}),
             isBinary: detail.base === "BinaryValue" ? true : undefined,
           }));
           break;

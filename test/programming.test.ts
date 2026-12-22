@@ -44,6 +44,7 @@ import {
   ResolvedComObject,
   SystemBCompiler,
   ZipReader,
+  ZipWriter,
 } from "../src/programming";
 import { KnxDataSecure } from "../src/security/KnxDataSecure";
 import {
@@ -1875,4 +1876,133 @@ describeReal("Real .knxprod Catalog Integration Tests (Ignore/*.knxprod)", () =>
       expect(plan.actions.some((a) => a.type === "ProgramSecurityObject")).toBe(true);
     }
   }, 30000);
+
+  test("Real Zennio Tecla RGB 1.3: resolves Enumeration Icon, PictureAlignment & IconFile ZIP PNG swatches", async () => {
+    const teclaFile = path.resolve(__dirname, "../Ignore/[Cert.]_Tecla_RGB_1.3_EIFAItRUk.knxprod");
+    if (!fs.existsSync(teclaFile)) return;
+
+    const parsed = await KnxProdParser.parseFile(teclaFile, { language: "es-ES" });
+    const app = parsed.applications[0];
+    expect(app.iconFile).toBe("M-0071_BG-Flat6.5F1.5F5-icons.2Ezip");
+
+    const indepType = app.parameterTypes.get("M-0071_A-5C41-13-6743_PT-eIndependentColor");
+    expect(indepType?.detail.kind).toBe("Restriction");
+    if (indepType?.detail.kind === "Restriction") {
+      expect(indepType.detail.enumerations[0]).toMatchObject({
+        value: 0,
+        text: "",
+        icon: "colorGreen",
+        pictureAlignment: "Repeat",
+      });
+      expect(indepType.detail.enumerations[12]).toMatchObject({ value: 12, text: "Base Colour" });
+      expect(indepType.detail.enumerations[12].icon).toBeUndefined();
+    }
+
+    const session = new DeviceConfigSession(parsed);
+    const ui = session.getUiState();
+    const colorParam = ui.parameters.find(
+      (p) => p.options?.some((o) => o.icon === "colorGreen"),
+    );
+    expect(colorParam).toBeDefined();
+    expect(ui.icons).toBeDefined();
+    expect(ui.icons!.colorGreen).toMatch(/^data:image\/png;base64,/);
+    expect(ui.icons!.colorColdWhite).toMatch(/^data:image\/png;base64,/);
+    expect(Object.keys(ui.icons!).length).toBeGreaterThanOrEqual(12);
+    expect(session.getIcon("colorBlue")?.mimeType).toBe("image/png");
+  }, 30000);
+});
+
+describe("Enumeration Icon & IconFile ZIP resolution (synthetic .knxprod)", () => {
+  test("parses Enumeration Icon/PictureAlignment and resolves assets from IconFile ZIP and loose Baggage fallback", async () => {
+    // Minimal valid 1x1 PNG header bytes
+    const pngGreen = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const pngLoose = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+
+    const iconsZip = new ZipWriter();
+    iconsZip.addBuffer("colorGreen.png", pngGreen);
+    const iconsZipBuf = iconsZip.toBuffer();
+
+    const baggagesXml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20">
+  <ManufacturerData>
+    <Manufacturer RefId="M-0071">
+      <Baggages>
+        <Baggage Id="M-0071_BG-Demo-icons.2Ezip" TargetPath="Demo" Name="icons.zip" />
+        <Baggage Id="M-0071_BG-Demo-looseRed.2Epng" TargetPath="Demo" Name="looseRed.png" />
+      </Baggages>
+    </Manufacturer>
+  </ManufacturerData>
+</KNX>`;
+
+    const appXml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20">
+  <ManufacturerData>
+    <Manufacturer RefId="M-0071">
+      <ApplicationPrograms>
+        <ApplicationProgram Id="M-0071_A-1000-01-0001" ApplicationNumber="4096" ApplicationVersion="1"
+          ProgramType="ApplicationProgram" MaskVersion="MV-07B0" Name="Demo RGB"
+          IconFile="M-0071_BG-Demo-icons.2Ezip" DefaultLanguage="en-US">
+          <Static>
+            <Code><RelativeSegment Id="RS-1" Size="4" Offset="0" LoadStateMachine="4" /></Code>
+            <ParameterTypes>
+              <ParameterType Id="PT-Color" Name="eColor">
+                <TypeRestriction Base="Value" SizeInBit="8">
+                  <Enumeration Id="EN-0" Value="0" Text="" Icon="colorGreen" PictureAlignment="Repeat" />
+                  <Enumeration Id="EN-1" Value="1" Text="Red" Icon="looseRed" />
+                  <Enumeration Id="EN-2" Value="2" Text="No Colour" />
+                </TypeRestriction>
+              </ParameterType>
+            </ParameterTypes>
+            <Parameters>
+              <Parameter Id="P-1" Name="ledColor" ParameterType="PT-Color" Text="LED Color" Value="0">
+                <Memory CodeSegment="RS-1" Offset="0" BitOffset="0" />
+              </Parameter>
+            </Parameters>
+            <ParameterRefs>
+              <ParameterRef Id="PR-1" RefId="P-1" />
+            </ParameterRefs>
+            <ComObjectTable />
+            <ComObjectRefs />
+          </Static>
+          <Dynamic>
+            <ChannelIndependentBlock>
+              <ParameterBlock Id="PB-1" Name="Main" Text="Main">
+                <ParameterRefRef RefId="PR-1" />
+              </ParameterBlock>
+            </ChannelIndependentBlock>
+          </Dynamic>
+        </ApplicationProgram>
+      </ApplicationPrograms>
+    </Manufacturer>
+  </ManufacturerData>
+</KNX>`;
+
+    const outerZip = new ZipWriter();
+    outerZip.addBuffer("M-0071/Baggages.xml", Buffer.from(baggagesXml, "utf8"));
+    outerZip.addBuffer("M-0071/Baggages/Demo/icons.zip", iconsZipBuf);
+    outerZip.addBuffer("M-0071/Baggages/Demo/looseRed.png", pngLoose);
+    outerZip.addBuffer("M-0071/M-0071_A-1000-01-0001.xml", Buffer.from(appXml, "utf8"));
+
+    const parsed = await KnxProdParser.parseBuffer(outerZip.toBuffer(), {}, "demo-rgb.knxprod");
+    expect(parsed.applications[0].iconFile).toBe("M-0071_BG-Demo-icons.2Ezip");
+
+    const session = new DeviceConfigSession(parsed);
+    const ui = session.getUiState();
+    const field = ui.parameters.find((p) => p.paramRefId === "PR-1");
+    expect(field?.options).toEqual([
+      { id: "EN-0", value: 0, label: "", icon: "colorGreen", pictureAlignment: "Repeat", isBinary: undefined },
+      { id: "EN-1", value: 1, label: "Red", icon: "looseRed", isBinary: undefined },
+      { id: "EN-2", value: 2, label: "No Colour", isBinary: undefined },
+    ]);
+    expect(ui.icons).toEqual({
+      colorGreen: `data:image/png;base64,${pngGreen.toString("base64")}`,
+      looseRed: `data:image/png;base64,${pngLoose.toString("base64")}`,
+    });
+  });
 });
