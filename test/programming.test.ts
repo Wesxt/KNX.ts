@@ -16,7 +16,9 @@ import {
   decodeExtObjectHeader,
   encodeExtObjectHeader,
   encodeMemoryExtendedWriteData,
+  isDefaultBcuKey,
   ManagementReturnCode,
+  parseBcuKey,
   RestartEraseCode,
 } from "../src/management/apduBuilders";
 import {
@@ -126,6 +128,8 @@ interface MockSystemBDeviceConfig {
   maxApduLength?: number;
   groatFormat?: 0 | 1;
   hasPeiObject?: boolean;
+  /** Optional 4-byte BCU key configured on access level 2 (enforces real System B write access control). */
+  bcuKey?: Buffer;
   dataSecure?: {
     toolKey: Buffer;
     requireSecure?: boolean;
@@ -166,6 +170,8 @@ class MockSystemBDevice {
   public restarted = false;
   public masterResetEraseCode?: number;
   public authorized = false;
+  public bcuKey: Buffer | null = null;
+  public sessionAccessLevel = 3;
   public maxObservedApduLength = 0;
 
   // Phase 2 Security Interface Object (Type 17) state
@@ -193,6 +199,7 @@ class MockSystemBDevice {
     this.groatFormat = cfg.groatFormat ?? 1;
     this.hasPeiObject = cfg.hasPeiObject ?? false;
     this.requireSecure = cfg.dataSecure?.requireSecure ?? false;
+    this.bcuKey = cfg.bcuKey ? Buffer.from(cfg.bcuKey) : null;
 
     if (cfg.dataSecure) {
       this.toolKey = Buffer.from(cfg.dataSecure.toolKey);
@@ -391,15 +398,32 @@ class MockSystemBDevice {
 
     // Authorize Request
     if (rawApci === APCIEnum.A_Authorize_Request_Protocol_Data_Unit) {
-      this.authorized = true;
+      const provided = apdu.data.subarray(1, 5);
+      const expected = this.bcuKey ?? Buffer.from([0xff, 0xff, 0xff, 0xff]);
+      const matched = provided.length === 4 && provided.equals(expected);
+      this.sessionAccessLevel = matched ? 0x02 : 0x03;
+      this.authorized = matched;
       this.sendResp(
         bus,
         src,
         APCIEnum.A_Authorize_Response_Protocol_Data_Unit,
-        Buffer.from([0x02]),
+        Buffer.from([this.sessionAccessLevel]),
         false,
         isSecureFrame,
       );
+      return;
+    }
+
+    // Key Write (DM_SetKey_RCo)
+    if (rawApci === APCIEnum.A_Key_Write_Protocol_Data_Unit && apdu.data.length >= 5) {
+      const level = apdu.data[0];
+      const newKey = apdu.data.subarray(1, 5);
+      if (this.sessionAccessLevel <= level && level <= 2) {
+        this.bcuKey = newKey.equals(Buffer.from([0xff, 0xff, 0xff, 0xff])) ? null : Buffer.from(newKey);
+        this.sendResp(bus, src, APCIEnum.A_Key_Response_Protocol_Data_Unit, Buffer.from([level]), false, isSecureFrame);
+      } else {
+        this.sendResp(bus, src, APCIEnum.A_Key_Response_Protocol_Data_Unit, Buffer.from([0xff]), false, isSecureFrame);
+      }
       return;
     }
 
@@ -410,6 +434,10 @@ class MockSystemBDevice {
       if (objIdx === 2 && pid === KNXPropertyId.PID_TABLE) {
         const pdt = this.groatFormat === 1 ? 0x14 : 0x12; // PDT_GENERIC_04 vs PDT_GENERIC_02
         const resp = Buffer.from([objIdx, pid, 0x03, 0x80 | pdt, 0x0f, 0xff, 0x31]);
+        this.sendResp(bus, src, APCIEnum.A_PropertyDescription_Response_Protocol_Data_Unit, resp, false, isSecureFrame);
+      } else if (objIdx === 4 && pid === KNXPropertyId.PID_LOAD_STATE_CONTROL) {
+        // PDT_CONTROL (0x00), writeEnabled=true, maxElements=1, readLevel=3, writeLevel=2
+        const resp = Buffer.from([objIdx, pid, 0x01, 0x80, 0x00, 0x01, 0x32]);
         this.sendResp(bus, src, APCIEnum.A_PropertyDescription_Response_Protocol_Data_Unit, resp, false, isSecureFrame);
       } else {
         const resp = Buffer.from([objIdx, pid, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -791,6 +819,10 @@ class MockSystemBDevice {
     if (objIdx === 5 && !this.hasPeiObject) return null;
 
     if (pid === KNXPropertyId.PID_LOAD_STATE_CONTROL && data.length >= 1) {
+      if (this.bcuKey && this.sessionAccessLevel > 2) {
+        // Real KNX System B rejects PID_LOAD_STATE_CONTROL write with count=0 when unauthorized
+        return null;
+      }
       const event = data[0] as LoadEvent;
       if (event === LoadEvent.UNLOAD) {
         this.loadStates.set(objIdx, LoadState.UNLOADED);
@@ -2282,5 +2314,117 @@ describe("Enumeration Icon & IconFile ZIP resolution (synthetic .knxprod)", () =
     session.setParameter("ctrl[2].title", "");
     const titleField = session.getParameter("ctrl[2].title");
     expect(titleField?.isModified).toBe(false);
+  });
+
+  test("parseBcuKey handles ETS hex strings, numbers, and Buffers and rejects invalid formats", () => {
+    expect(parseBcuKey("11aa00ff").toString("hex")).toBe("11aa00ff");
+    expect(parseBcuKey("0x11 AA-00:FF").toString("hex")).toBe("11aa00ff");
+    expect(parseBcuKey("1234").toString("hex")).toBe("00001234");
+    expect(parseBcuKey(0xdeadbeef).toString("hex")).toBe("deadbeef");
+    expect(parseBcuKey(Buffer.from([0xca, 0xfe, 0xba, 0xbe])).toString("hex")).toBe("cafebabe");
+    expect(isDefaultBcuKey("FFFFFFFF")).toBe(true);
+    expect(isDefaultBcuKey("11AA00FF")).toBe(false);
+
+    expect(() => parseBcuKey("")).toThrow(/Invalid KNX BCU authorization key/);
+    expect(() => parseBcuKey("ZZZZ")).toThrow(/Invalid KNX BCU authorization key/);
+    expect(() => parseBcuKey("123456789")).toThrow(/Invalid KNX BCU authorization key/);
+    expect(() => parseBcuKey(Buffer.from([0x01, 0x02]))).toThrow(/Invalid KNX authorization key length/);
+  });
+
+  test("BCU key protection fails fast in preflight, succeeds with authorizeKey, and can be cleared via updateBcuKey", async () => {
+    const bcuAppXml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20">
+  <ManufacturerData>
+    <Manufacturer RefId="M-0071">
+      <ApplicationPrograms>
+        <ApplicationProgram Id="M-0071_A-5541-44-5AA9" ApplicationNumber="21825" ApplicationVersion="68" ProgramType="ApplicationProgram" MaskVersion="MV-07B0" Name="Z50 Test" LoadProcedureStyle="MergedProcedure" PeiType="0" DefaultLanguage="en-US">
+          <Static>
+            <Code>
+              <RelativeSegment Id="M-0071_A-5541-44-5AA9_RS-04-00000" Name="Params" Size="32" LoadStateMachine="4" Offset="0">
+                <Data>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</Data>
+              </RelativeSegment>
+            </Code>
+            <AddressTable MaxEntries="16" />
+            <AssociationTable MaxEntries="16" />
+            <LoadProcedures>
+              <LoadProcedure MergeId="2">
+                <LdCtrlRelSegment AppliesTo="full,par" LsmIdx="4" Size="32" Mode="0" Fill="0" />
+              </LoadProcedure>
+              <LoadProcedure MergeId="4">
+                <LdCtrlWriteRelMem AppliesTo="full,par" ObjIdx="4" Offset="0" Size="32" Verify="true" />
+              </LoadProcedure>
+            </LoadProcedures>
+            <Options SupportsExtendedMemoryServices="true" />
+          </Static>
+          <Dynamic />
+        </ApplicationProgram>
+      </ApplicationPrograms>
+    </Manufacturer>
+  </ManufacturerData>
+</KNX>`;
+    const bcuZip = buildZipBuffer({ "M-0071/M-0071_A-5541-44-5AA9.xml": bcuAppXml });
+    const prod = await KnxProdParser.parseBuffer(bcuZip, {}, "bcu-z50.knxprod");
+    const bus = new MockKNXBusService("1.1.200");
+    const bcuKey = Buffer.from("11AA00FF", "hex");
+    const dev = new MockSystemBDevice({
+      individualAddress: "1.2.19",
+      manufacturerId: 0x0071,
+      hardwareType: Buffer.from("007100005540", "hex"),
+      bcuKey,
+    });
+    dev.attach(bus);
+
+    const programmer = new KNXDeviceProgrammer(new KNXManagement(bus, { minFrameDelayMs: 0, responseTimeoutMs: 500, ackTimeoutMs: 250 }));
+
+    // 1. Default key (0xFFFFFFFF) fails fast during dryRun preflight with a clear BCU key error
+    await expect(programmer.download("1.2.19", prod, {}, { dryRun: true })).rejects.toThrow(
+      /BCU authorization failed on 1\.2\.19: device is protected by a BCU key \(accessLevel=3, required <= 2\)/,
+    );
+
+    // 2. Wrong custom key fails fast with rejected-key message
+    await expect(
+      programmer.download("1.2.19", prod, {}, { dryRun: true, authorizeKey: "DEADBEEF" }),
+    ).rejects.toThrow(/BCU authorization failed on 1\.2\.19: the provided BCU key was rejected/);
+
+    // 3. Bypassing verifyDeviceBeforeWrite reaches LSM 4 Unload and reports exact operation + BCU hint
+    await expect(
+      programmer.download("1.2.19", prod, {}, { dryRun: false, verifyDeviceBeforeWrite: false }),
+    ).rejects.toThrow(/LSM 4 Unload rejected by 1\.2\.19 \(objectIndex=4, propertyId=5, accessLevel=3\).*BCU key/);
+
+    // 4. Correct BCU key (ETS hex string) passes preflight and downloads successfully
+    const dlRes = await programmer.download("1.2.19", prod, {}, { dryRun: false, authorizeKey: "11 AA 00 FF" });
+    expect(dlRes.preflight?.accessLevel).toBe(2);
+    expect(dlRes.preflight?.requiredWriteAccessLevel).toBe(2);
+    expect(dlRes.bytesWritten).toBeGreaterThan(0);
+
+    // 5. updateBcuKey rejects wrong current key
+    await expect(programmer.updateBcuKey("1.2.19", { currentKey: "00000000" })).rejects.toThrow(
+      /current BCU key was rejected/,
+    );
+
+    // 6. Clearing BCU key restores factory unlocked state (0xFFFFFFFF)
+    const clearRes = await programmer.updateBcuKey("1.2.19", { currentKey: "11AA00FF" });
+    expect(clearRes).toEqual({
+      individualAddress: "1.2.19",
+      grantedLevel: 2,
+      level: 2,
+      cleared: true,
+      verifiedAccessLevel: 2,
+    });
+    expect(dev.bcuKey).toBeNull();
+
+    // 7. Subsequent dryRun without authorizeKey now succeeds
+    const unlockedDry = await programmer.download("1.2.19", prod, {}, { dryRun: true });
+    expect(unlockedDry.preflight?.accessLevel).toBe(2);
+
+    // 8. Setting a new BCU key locks the device again
+    const lockRes = await programmer.updateBcuKey("1.2.19", { newKey: "CAFEBABE" });
+    expect(lockRes.cleared).toBe(false);
+    expect(lockRes.verifiedAccessLevel).toBe(2);
+    await expect(programmer.download("1.2.19", prod, {}, { dryRun: true })).rejects.toThrow(
+      /device is protected by a BCU key/,
+    );
+    const relockedDry = await programmer.download("1.2.19", prod, {}, { dryRun: true, authorizeKey: "CAFEBABE" });
+    expect(relockedDry.preflight?.accessLevel).toBe(2);
   });
 });

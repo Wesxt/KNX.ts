@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { KNXService } from "../connection/KNXService";
 import { DeviceDescriptorType0 } from "../core/resources/DeviceDescriptorType";
 import { getKNXManufacturerName } from "../core/resources/KNXManufacturers";
-import { RestartEraseCode } from "../management/apduBuilders";
+import { DEFAULT_BCU_KEY, isDefaultBcuKey, parseBcuKey, RestartEraseCode } from "../management/apduBuilders";
 import {
   KNXInterfaceObjectType,
   KnxIpInterfaceConfig,
@@ -37,6 +37,8 @@ import {
   KnxProdParseOptions,
   ParsedKnxProd,
   SecurityCommissioningImage,
+  UpdateBcuKeyOptions,
+  UpdateBcuKeyResult,
 } from "./types";
 
 const PDT_GENERIC_02 = 0x12; // 18: 2-byte Association Table entry (1B TSAP + 1B ASAP)
@@ -199,6 +201,7 @@ export class KNXDeviceProgrammer {
     const verifyMemoryMode = options.verifyMemoryMode ?? "response";
 
     const { knxProd, app } = unwrapSource(source);
+    const resolvedAuthorizeKey = parseBcuKey(options.authorizeKey ?? DEFAULT_BCU_KEY);
 
     // Fail fast on proprietary ETS Download Plugins / DCAs unless explicitly overridden
     if (mode !== "unload" && app.extension?.hasDownloadPlugin && !options.allowDcaOverride) {
@@ -269,7 +272,7 @@ export class KNXDeviceProgrammer {
       // ======================================================================
       emitProgress(0, plan.actions.length, "verify", `Inspecting device ${individualAddress}`);
       preflight = await this.runPreflight(session, app, image, {
-        authorizeKey: options.authorizeKey ?? 0xffffffff,
+        authorizeKey: resolvedAuthorizeKey,
         interfaceMaxApdu,
         verifyDevice,
         strictHwCheck,
@@ -393,7 +396,7 @@ export class KNXDeviceProgrammer {
             const targetIdx = await resolveObjectIndex(action.lsmIdx, action.objType, action.occurrence);
             emitProgress(idx, totalSteps, "unload", `Unloading LSM ${targetIdx}`);
             try {
-              const st = await session.writeLoadState(targetIdx, LoadEvent.UNLOAD);
+              const st = await this.writeLsmControl(session, targetIdx, LoadEvent.UNLOAD, "Unload", preflight);
               if (st !== LoadState.UNLOADED && !action.ignoreErrors) {
                 throw new Error(`LSM ${targetIdx} unload returned state ${LoadState[st] ?? st}`);
               }
@@ -408,7 +411,7 @@ export class KNXDeviceProgrammer {
           case "LoadStart": {
             const targetIdx = await resolveObjectIndex(action.lsmIdx, action.objType, action.occurrence);
             emitProgress(idx, totalSteps, "allocate", `Start loading LSM ${targetIdx}`);
-            const st = await session.writeLoadState(targetIdx, LoadEvent.START_LOADING);
+            const st = await this.writeLsmControl(session, targetIdx, LoadEvent.START_LOADING, "StartLoading", preflight);
             if (st !== LoadState.LOADING) {
               await this.throwWithLsmError(session, targetIdx, `START_LOADING returned state ${LoadState[st] ?? st}`);
             }
@@ -425,7 +428,14 @@ export class KNXDeviceProgrammer {
             payload.writeUInt32BE(action.size >>> 0, 1);
             payload.writeUInt8(action.mode & 0xff, 5);
             payload.writeUInt8(action.fill & 0xff, 6);
-            const st = await session.writeLoadState(targetIdx, LoadEvent.ADDITIONAL_LOAD_CONTROLS, payload);
+            const st = await this.writeLsmControl(
+              session,
+              targetIdx,
+              LoadEvent.ADDITIONAL_LOAD_CONTROLS,
+              `AllocRelSegment(${action.size} B, mode=${action.mode})`,
+              preflight,
+              payload,
+            );
             if (st !== LoadState.LOADING) {
               await this.throwWithLsmError(
                 session,
@@ -454,7 +464,14 @@ export class KNXDeviceProgrammer {
             payload.writeUInt8(action.access & 0xff, 5);
             payload.writeUInt8(action.memType & 0xff, 6);
             payload.writeUInt8(action.segFlags & 0xff, 7);
-            const st = await session.writeLoadState(action.lsmIdx, LoadEvent.ADDITIONAL_LOAD_CONTROLS, payload);
+            const st = await this.writeLsmControl(
+              session,
+              action.lsmIdx,
+              LoadEvent.ADDITIONAL_LOAD_CONTROLS,
+              `AllocAbsSegment(0x${action.address.toString(16)}, ${action.size} B)`,
+              preflight,
+              payload,
+            );
             if (st !== LoadState.LOADING) {
               await this.throwWithLsmError(
                 session,
@@ -802,7 +819,13 @@ export class KNXDeviceProgrammer {
           case "LoadCompleted": {
             const targetIdx = await resolveObjectIndex(action.lsmIdx, action.objType, action.occurrence);
             emitProgress(idx, totalSteps, "finalize", `Completing load on LSM ${targetIdx}`);
-            const st = await session.writeLoadState(targetIdx, LoadEvent.LOAD_COMPLETED);
+            const st = await this.writeLsmControl(
+              session,
+              targetIdx,
+              LoadEvent.LOAD_COMPLETED,
+              "LoadCompleted",
+              preflight,
+            );
             if (st !== LoadState.LOADED) {
               await this.throwWithLsmError(session, targetIdx, `LOAD_COMPLETED returned state ${LoadState[st] ?? st}`);
             }
@@ -1021,6 +1044,74 @@ export class KNXDeviceProgrammer {
   }
 
   /**
+   * Updates or clears (`newKey` omitted or `0xFFFFFFFF`) the 4-byte KNX BCU authorization key
+   * on a device (`DM_SetKey_RCo`, 03_05_02 §3.6.1).
+   *
+   * Authenticates with `currentKey` first, validates that the granted access level permits
+   * writing keys, writes `newKey` to `options.level ?? grantedLevel`, and re-authorizes with
+   * `newKey` to confirm the change took effect.
+   */
+  public async updateBcuKey(
+    individualAddress: string,
+    options: UpdateBcuKeyOptions = {},
+  ): Promise<UpdateBcuKeyResult> {
+    const currentKeyBuf = parseBcuKey(options.currentKey ?? DEFAULT_BCU_KEY);
+    const newKeyBuf = parseBcuKey(options.newKey ?? DEFAULT_BCU_KEY);
+    const cleared = isDefaultBcuKey(newKeyBuf);
+
+    return this.management.withSession(
+      individualAddress,
+      async (session) => {
+        const grantedLevel = await session.authorize(currentKeyBuf);
+        let requiredLevel = 2;
+        for (const objIdx of [4, 3]) {
+          try {
+            const desc = await session.readPropertyDescription({
+              objectIndex: objIdx,
+              propertyId: KNXPropertyId.PID_LOAD_STATE_CONTROL,
+              propertyIndex: 0,
+            });
+            if (desc.maxElements > 0 && desc.writeEnabled) {
+              requiredLevel = desc.writeAccessLevel;
+              break;
+            }
+          } catch {
+            // Try next candidate or keep default level 2
+          }
+        }
+
+        if (grantedLevel > requiredLevel) {
+          throw new Error(
+            `BCU authorization failed on ${individualAddress}: the current BCU key was rejected by the device (accessLevel=${grantedLevel}, required <= ${requiredLevel}).`,
+          );
+        }
+
+        const targetLevel = options.level ?? grantedLevel;
+        if (!Number.isInteger(targetLevel) || targetLevel < 0 || targetLevel > 15) {
+          throw new Error(`Invalid BCU key access level: ${targetLevel} (expected 0..15)`);
+        }
+        if (targetLevel < grantedLevel) {
+          throw new Error(
+            `Cannot write BCU key for access level ${targetLevel} on ${individualAddress}: current key only granted access level ${grantedLevel}.`,
+          );
+        }
+
+        await session.setKey(targetLevel, newKeyBuf);
+        const verifiedAccessLevel = await session.authorize(newKeyBuf);
+
+        return {
+          individualAddress,
+          grantedLevel,
+          level: targetLevel,
+          cleared,
+          verifiedAccessLevel,
+        };
+      },
+      options.sessionOptions,
+    );
+  }
+
+  /**
    * Reads the KNXnet/IP Parameter Object (Object Type 11, 03_08_03 §2.5) configuration from a KNXnet/IP Interface or Router.
    * Auto-discovers Object Type 11 via `PID_IO_LIST` unless `options.objectIndex` is supplied.
    */
@@ -1028,7 +1119,7 @@ export class KNXDeviceProgrammer {
     individualAddress: string,
     options: {
       objectIndex?: number;
-      authorizeKey?: number | Buffer;
+      authorizeKey?: number | Buffer | string;
       sessionOptions?: OpenSessionOptions;
     } = {},
   ): Promise<KnxIpInterfaceConfig> {
@@ -1069,7 +1160,7 @@ export class KNXDeviceProgrammer {
     config: KnxIpInterfaceWriteConfig,
     options: {
       objectIndex?: number;
-      authorizeKey?: number | Buffer;
+      authorizeKey?: number | Buffer | string;
       restart?: boolean;
       readBack?: boolean;
       sessionOptions?: OpenSessionOptions;
@@ -1632,7 +1723,7 @@ export class KNXDeviceProgrammer {
     app: KnxApplicationProgram,
     image: CompiledSystemBImage,
     opts: {
-      authorizeKey: number | Buffer;
+      authorizeKey: number | Buffer | string;
       interfaceMaxApdu: number;
       verifyDevice: boolean;
       strictHwCheck: boolean;
@@ -1706,12 +1797,51 @@ export class KNXDeviceProgrammer {
     const effectiveMaxApduLength = Math.max(15, Math.min(maxApduLength, opts.interfaceMaxApdu));
 
     // Authorize (standard in plain System B / BCU2 / BIM M112 downloads; skipped when using KNX Data Secure)
+    const authKeyBuf = parseBcuKey(opts.authorizeKey);
     let accessLevel: number | undefined;
     if (!opts.isSecureSession) {
       try {
-        accessLevel = await session.authorize(opts.authorizeKey);
+        accessLevel = await session.authorize(authKeyBuf);
       } catch {
         // Some devices without access control may ignore or reject authorize; continue if readable
+      }
+    }
+
+    const appObjIdx = resolvedModel === "SystemB" ? 4 : 3;
+
+    // Determine required write access level for PID_LOAD_STATE_CONTROL and fail fast on BCU-key lock
+    let requiredWriteAccessLevel: number | undefined;
+    if (!opts.isSecureSession && accessLevel !== undefined) {
+      if (accessLevel === 0) {
+        // Level 0 is the highest possible KNX access privilege — no extra bus round-trip needed
+        requiredWriteAccessLevel = 0;
+      } else {
+        if (resolvedModel !== "PropertyBased" && !isCouplerMaskVersion(maskVersion)) {
+          try {
+            const lsmDesc = await session.readPropertyDescription({
+              objectIndex: appObjIdx,
+              propertyId: KNXPropertyId.PID_LOAD_STATE_CONTROL,
+              propertyIndex: 0,
+            });
+            if (lsmDesc.maxElements > 0 && lsmDesc.writeEnabled) {
+              requiredWriteAccessLevel = lsmDesc.writeAccessLevel;
+            }
+          } catch {
+            // Fall back to standard KNX authorization levels
+          }
+        }
+        if (requiredWriteAccessLevel === undefined) {
+          // Standard KNX 4-level BCU (0..2 = privileged/configuration, 3 = free; 15/0xFF = free/unauthorized)
+          requiredWriteAccessLevel = 2;
+        }
+        if (opts.verifyDevice && accessLevel > requiredWriteAccessLevel) {
+          const usedDefault = isDefaultBcuKey(authKeyBuf);
+          throw new Error(
+            usedDefault
+              ? `BCU authorization failed on ${session.destinationAddress}: device is protected by a BCU key (accessLevel=${accessLevel}, required <= ${requiredWriteAccessLevel}). Provide the device's 4-byte BCU key (authorizeKey) to program it.`
+              : `BCU authorization failed on ${session.destinationAddress}: the provided BCU key was rejected by the device (accessLevel=${accessLevel}, required <= ${requiredWriteAccessLevel}). Verify the 4-byte BCU key.`,
+          );
+        }
       }
     }
 
@@ -1739,7 +1869,6 @@ export class KNXDeviceProgrammer {
     const hwTypeBuf = await tryReadProp(0, KNXPropertyId.PID_HARDWARE_TYPE);
     const orderBuf = await tryReadProp(0, KNXPropertyId.PID_ORDER_INFO);
     const fwVerBuf = await tryReadProp(0, KNXPropertyId.PID_VERSION);
-    const appObjIdx = resolvedModel === "SystemB" ? 4 : 3;
     const appLoadStateBuf = await tryReadProp(appObjIdx, KNXPropertyId.PID_LOAD_STATE_CONTROL);
     const curProgVerBuf = await tryReadProp(appObjIdx, KNXPropertyId.PID_PROGRAM_VERSION);
 
@@ -1785,6 +1914,7 @@ export class KNXDeviceProgrammer {
       currentAppLoadState: appLoadStateBuf && appLoadStateBuf.length >= 1 ? appLoadStateBuf.readUInt8(0) : undefined,
       associationTableFormat,
       accessLevel,
+      requiredWriteAccessLevel,
     };
   }
 
@@ -1876,6 +2006,34 @@ export class KNXDeviceProgrammer {
         opts.onChunkWritten(chunk.length);
         offset += chunk.length;
       }
+    }
+  }
+
+  private async writeLsmControl(
+    session: KNXManagementSession,
+    lsmIdx: number,
+    event: LoadEvent,
+    operationLabel: string,
+    preflight?: DevicePreflightInfo,
+    additionalPayload?: Buffer,
+  ): Promise<LoadState> {
+    try {
+      return await session.writeLoadState(lsmIdx, event, additionalPayload);
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("A_PropertyValue_Write rejected")) {
+        const lvl = preflight?.accessLevel;
+        const reqLvl = preflight?.requiredWriteAccessLevel ?? 2;
+        const levelInfo = lvl !== undefined ? `, accessLevel=${lvl}` : "";
+        const bcuHint =
+          lvl !== undefined && lvl > reqLvl
+            ? " (BCU authorization level is insufficient; the device is likely protected by a BCU key)"
+            : "";
+        throw new Error(
+          `LSM ${lsmIdx} ${operationLabel} rejected by ${session.destinationAddress} (objectIndex=${lsmIdx}, propertyId=${KNXPropertyId.PID_LOAD_STATE_CONTROL}${levelInfo})${bcuHint}`,
+        );
+      }
+      throw err;
     }
   }
 

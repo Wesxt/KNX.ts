@@ -699,7 +699,7 @@ export class KNXManagementSession {
    * Authenticates the session with a 4-byte authorization key (defaults to default key `0xFFFFFFFF`)
    * and returns the granted access level (`0` = highest privilege, `3` or `15` = lowest).
    */
-  public async authorize(key: number | Buffer = 0xffffffff): Promise<number> {
+  public async authorize(key: number | Buffer | string = 0xffffffff): Promise<number> {
     const apdu = await this.connection.request(
       APCIEnum.A_Authorize_Request_Protocol_Data_Unit,
       encodeAuthorizeRequestData(key),
@@ -714,7 +714,7 @@ export class KNXManagementSession {
    * Writes a 4-byte authorization key for the given access `level` (`0xFFFFFFFF` deletes the key).
    * Verifies that the returned access level in `A_Key_Response` matches `level`.
    */
-  public async setKey(level: number, key: number | Buffer): Promise<number> {
+  public async setKey(level: number, key: number | Buffer | string): Promise<number> {
     const apdu = await this.connection.request(
       APCIEnum.A_Key_Write_Protocol_Data_Unit,
       encodeKeyWriteData(level, key),
@@ -3290,15 +3290,15 @@ export class KNXManagement {
     return this.withSession(individualAddress, (s) => s.identifyDevice());
   }
 
-  public async authorize(individualAddress: string, key: number | Buffer = 0xffffffff): Promise<number> {
+  public async authorize(individualAddress: string, key: number | Buffer | string = 0xffffffff): Promise<number> {
     return this.withSession(individualAddress, (s) => s.authorize(key));
   }
 
   public async setKey(
     individualAddress: string,
     level: number,
-    key: number | Buffer,
-    authKey?: number | Buffer,
+    key: number | Buffer | string,
+    authKey?: number | Buffer | string,
   ): Promise<number> {
     return this.withSession(individualAddress, async (s) => {
       if (authKey !== undefined) {

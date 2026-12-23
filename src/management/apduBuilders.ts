@@ -752,11 +752,38 @@ export function decodeAdcResponseApdu(apdu: APDU): { channelNr: number; readCoun
 // 4. Authorization, Keys & Group Object Link Services (03_03_07 §3.4.6, §3.5.7–8)
 // ============================================================================
 
-export function normalizeAuthKey(key: number | Buffer): Buffer {
+/** Default KNX BCU authorization key (`0xFFFFFFFF`, factory-unlocked). */
+export const DEFAULT_BCU_KEY = 0xffffffff;
+
+const DEFAULT_BCU_KEY_BUF = Buffer.from([0xff, 0xff, 0xff, 0xff]);
+
+/**
+ * Parses a 4-byte KNX BCU authorization key from:
+ * - a 32-bit unsigned integer (`0x00000000`–`0xFFFFFFFF`),
+ * - a 4-byte `Buffer`, or
+ * - an ETS hexadecimal string of 1 to 8 hex digits (optionally prefixed with `0x` and/or separated by spaces/hyphens/colons; shorter hex strings are left-padded with `0`, matching ETS).
+ */
+export function parseBcuKey(key: number | Buffer | string): Buffer {
   if (typeof key === "number") {
+    if (!Number.isInteger(key) || key < 0 || key > 0xffffffff) {
+      throw new Error(`Invalid KNX BCU authorization key number: ${key} (expected 0x00000000..0xFFFFFFFF)`);
+    }
     const buf = Buffer.alloc(4);
     buf.writeUInt32BE(key >>> 0, 0);
     return buf;
+  }
+  if (typeof key === "string") {
+    const cleaned = key
+      .trim()
+      .replace(/^0x/i, "")
+      .replace(/[\s:\-_]/g, "")
+      .toUpperCase();
+    if (!/^[0-9A-F]{1,8}$/.test(cleaned)) {
+      throw new Error(
+        `Invalid KNX BCU authorization key "${key}": expected 1 to 8 hexadecimal characters (4 bytes, e.g. 11AA00FF).`,
+      );
+    }
+    return Buffer.from(cleaned.padStart(8, "0"), "hex");
   }
   if (key.length !== 4) {
     throw new Error(`Invalid KNX authorization key length: ${key.length} (expected 4 bytes)`);
@@ -764,11 +791,20 @@ export function normalizeAuthKey(key: number | Buffer): Buffer {
   return Buffer.from(key);
 }
 
+/** Returns true when `key` equals the default unlocked KNX BCU key (`0xFFFFFFFF`). */
+export function isDefaultBcuKey(key: number | Buffer | string): boolean {
+  return parseBcuKey(key).equals(DEFAULT_BCU_KEY_BUF);
+}
+
+export function normalizeAuthKey(key: number | Buffer | string): Buffer {
+  return parseBcuKey(key);
+}
+
 /**
  * Encodes `A_Authorize_Request` (`0x03D1`, 03_03_07 §3.5.7 Fig. 86):
  * Octet 8 = 0x00 (must be 0), Octet 9..12 = 4-byte key.
  */
-export function encodeAuthorizeRequestData(key: number | Buffer = 0xffffffff): Buffer {
+export function encodeAuthorizeRequestData(key: number | Buffer | string = DEFAULT_BCU_KEY): Buffer {
   return Buffer.concat([Buffer.from([0x00]), normalizeAuthKey(key)]);
 }
 
@@ -783,7 +819,7 @@ export function decodeAuthorizeResponseData(payload: Buffer): number {
  * Encodes `A_Key_Write` (`0x03D3`, 03_03_07 §3.5.8 Fig. 89):
  * Octet 8 = level (1 byte), Octet 9..12 = 4-byte key.
  */
-export function encodeKeyWriteData(level: number, key: number | Buffer): Buffer {
+export function encodeKeyWriteData(level: number, key: number | Buffer | string): Buffer {
   return Buffer.concat([Buffer.from([level & 0xff]), normalizeAuthKey(key)]);
 }
 

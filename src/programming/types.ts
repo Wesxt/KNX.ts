@@ -1083,8 +1083,8 @@ export interface DownloadProgressEvent {
 export interface DeviceDownloadOptions {
   /** Download mode (`"full"` = full application + tables, `"par"` = parameters only, `"grp"` = group tables only, `"par,grp"`, `"ap1"`, `"unload"`). Default: `"ap1"` (full Application 1 + tables, matching MV-07B0). */
   mode?: DownloadMode;
-  /** Authorization key (defaults to KNX default key `0xFFFFFFFF`). */
-  authorizeKey?: number | Buffer;
+  /** Authorization key (4-byte BCU key as uint32, 4-byte Buffer, or 1..8-char ETS hex string; defaults to `0xFFFFFFFF`). */
+  authorizeKey?: number | Buffer | string;
   /**
    * When true, compiles and validates the entire download plan and runs optional read-only device verification
    * WITHOUT writing a single byte or changing any device state.
@@ -1176,6 +1176,34 @@ export interface DevicePreflightInfo {
   currentAppLoadState?: number;
   associationTableFormat: 0 | 1;
   accessLevel?: number;
+  /** Maximum access level allowed to write `PID_LOAD_STATE_CONTROL` (e.g. `0`, `1`, or `2` on System B). */
+  requiredWriteAccessLevel?: number;
+}
+
+/**
+ * Options for updating or clearing a device's 4-byte KNX BCU authorization key (`DM_SetKey_RCo`, 03_05_02 §3.6.1).
+ */
+export interface UpdateBcuKeyOptions {
+  /** Current 4-byte BCU key used to authenticate first (defaults to `0xFFFFFFFF`). */
+  currentKey?: number | Buffer | string;
+  /** New 4-byte BCU key to write. Omit or pass `0xFFFFFFFF` / `"FFFFFFFF"` to clear/remove BCU key protection. */
+  newKey?: number | Buffer | string;
+  /** Target access level (`0..15`). Defaults to the access level granted by `currentKey` (e.g. `2` or `0`). */
+  level?: number;
+  /** Optional session options (rarely needed; BCU keys are normally used on plain sessions). */
+  sessionOptions?: OpenSessionOptions;
+}
+
+export interface UpdateBcuKeyResult {
+  individualAddress: string;
+  /** Access level granted when authenticating with `currentKey`. */
+  grantedLevel: number;
+  /** Access level written via `A_Key_Write`. */
+  level: number;
+  /** True when the key was reset to the factory default `0xFFFFFFFF`. */
+  cleared: boolean;
+  /** Access level returned when re-authorizing with the newly written key (`newKey` or `0xFFFFFFFF`). */
+  verifiedAccessLevel: number;
 }
 
 export interface DeviceDownloadResult {
@@ -1193,8 +1221,8 @@ export interface DeviceDownloadResult {
 }
 
 export interface DeviceDiagnosticsOptions {
-  /** Authorization key for plain sessions (defaults to `0xFFFFFFFF`). */
-  authorizeKey?: number | Buffer;
+  /** Authorization key for plain sessions (4-byte BCU key; defaults to `0xFFFFFFFF`). */
+  authorizeKey?: number | Buffer | string;
   /** Optional management session options (e.g. `{ secure: true }` for KNX Data Secure devices). */
   sessionOptions?: OpenSessionOptions;
   /** Read Group Address Table (`GrAT`). Default: `true`. */
