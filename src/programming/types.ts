@@ -125,6 +125,7 @@ export type KnxParameterTypeKind =
       base: "Value" | "BinaryValue";
       sizeInBit: number;
       enumerations: KnxEnumerationValue[];
+      uiHint?: string;
     }
   | {
       kind: "Float";
@@ -132,6 +133,7 @@ export type KnxParameterTypeKind =
       sizeInBit: number;
       minInclusive?: number;
       maxInclusive?: number;
+      displayFormat?: string;
     }
   | {
       kind: "Text";
@@ -298,6 +300,20 @@ export interface KnxModuleDef {
   dynamic: KnxDynamicNode[];
 }
 
+export interface KnxLayoutRowDef {
+  id?: string;
+  name?: string;
+  text?: string;
+  collapseIfEmpty?: boolean;
+}
+
+export interface KnxLayoutColumnDef {
+  id?: string;
+  name?: string;
+  text?: string;
+  width?: string;
+}
+
 /**
  * Compact AST node for `<Dynamic>` trees inside ApplicationProgram and ModuleDef.
  */
@@ -310,6 +326,11 @@ export type KnxDynamicNode =
       text?: string;
       textParameterRefId?: string;
       access?: string;
+      inline?: boolean;
+      layout?: "List" | "Grid" | "Table";
+      cell?: string;
+      rows?: KnxLayoutRowDef[];
+      columns?: KnxLayoutColumnDef[];
       children: KnxDynamicNode[];
     }
   | {
@@ -321,6 +342,7 @@ export type KnxDynamicNode =
       type: "ParameterRefRef";
       refId: string;
       indentLevel?: number;
+      cell?: string;
     }
   | {
       type: "ComObjectRefRef";
@@ -350,6 +372,7 @@ export type KnxDynamicNode =
       id?: string;
       text: string;
       uiHint?: string;
+      cell?: string;
     };
 
 export interface KnxWhenNode {
@@ -1278,6 +1301,7 @@ export interface UiParameterField {
   access: "ReadWrite" | "Read" | "None";
   readOnly: boolean;
   widget: ParameterWidgetType;
+  uiHint?: string;
   typeKind: KnxParameterType["detail"]["kind"];
   sizeInBit?: number;
   numberType?: "unsignedInt" | "signedInt" | "float";
@@ -1292,6 +1316,7 @@ export interface UiParameterField {
   baggageRefId?: string;
   options?: UiParameterOption[];
   indentLevel: number;
+  cell?: string;
   value: string;
   defaultValue: string;
   isModified: boolean;
@@ -1304,9 +1329,36 @@ export interface UiSeparatorItem {
   id?: string;
   text: string;
   uiHint?: string;
+  cell?: string;
 }
 
-export type UiBlockItem = UiParameterField | UiSeparatorItem;
+export interface UiLayoutRow {
+  id?: string;
+  name?: string;
+  label: string;
+  collapseIfEmpty?: boolean;
+}
+
+export interface UiLayoutColumn {
+  id?: string;
+  name?: string;
+  label: string;
+  width?: string;
+}
+
+export interface UiInlineBlockItem {
+  kind: "inlineBlock";
+  id: string;
+  name: string;
+  label: string;
+  layout: "List" | "Grid" | "Table";
+  cell?: string;
+  rows?: UiLayoutRow[];
+  columns?: UiLayoutColumn[];
+  items: UiBlockItem[];
+}
+
+export type UiBlockItem = UiParameterField | UiSeparatorItem | UiInlineBlockItem;
 
 export interface UiParameterBlockNode {
   id: string;

@@ -1690,6 +1690,7 @@ const IGNORE_DIR = path.resolve(__dirname, "../Ignore");
 const MAXINBOX_FILE = path.join(IGNORE_DIR, "[Cert.]_MAXinBOX_66_v3_2.1_EIFAItRUk.knxprod");
 const RAILQUAD_FILE = path.join(IGNORE_DIR, "[Cert.]_RailQUAD_8_v2_1.3_EIFAItRUk.knxprod");
 const CX_FILE = path.join(IGNORE_DIR, "CX_1.2_EIFAItRUk.knxprod");
+const Z50_FILE = path.join(IGNORE_DIR, "Z50_4.4_EIFAItRUk.knxprod");
 const SCHNEIDER_FILE = path.join(IGNORE_DIR, "MTN6185-nnnnS_ETS5_ETS6_1842_10_2026_36.knxprod");
 
 const describeReal = fs.existsSync(MAXINBOX_FILE) ? describe : describe.skip;
@@ -1910,6 +1911,91 @@ describeReal("Real .knxprod Catalog Integration Tests (Ignore/*.knxprod)", () =>
     expect(Object.keys(ui.icons!).length).toBeGreaterThanOrEqual(12);
     expect(session.getIcon("colorBlue")?.mimeType).toBe("image/png");
   }, 30000);
+
+  test("Real Zennio Z50 4.4 (es-ES): inline Grid/Table blocks, ModuleDef translations, and clean ComObjects", async () => {
+    if (!fs.existsSync(Z50_FILE)) return;
+
+    const parsed = await KnxProdParser.parseFile(Z50_FILE, { language: "es-ES" });
+    const session = new DeviceConfigSession(parsed);
+    session.setParameter("M-0071_A-5541-44-5AA9_P-62_R-62", "3");
+    // Explicitly setting a parameter back to its default must NOT flag isModified
+    session.setParameter("M-0071_A-5541-44-5AA9_MD-2_M-4_r2_M-0071_A-5541-44-5AA9_MD-2_P-4_R-4", "0");
+
+    const ui = session.getUiState();
+    const findBlock = (
+      blocks: ReturnType<DeviceConfigSession["getUiState"]>["channels"][number]["blocks"],
+      pred: (b: ReturnType<DeviceConfigSession["getUiState"]>["channels"][number]["blocks"][number]) => boolean,
+    ): ReturnType<DeviceConfigSession["getUiState"]>["channels"][number]["blocks"][number] | undefined => {
+      for (const b of blocks) {
+        if (pred(b)) return b;
+        const nested = findBlock(b.blocks, pred);
+        if (nested) return nested;
+      }
+      return undefined;
+    };
+
+    const visCh = ui.channels.find((c) => c.id === "M-0071_A-5541-44-5AA9_CH-2");
+    expect(visCh?.label).toBe("Visualización");
+
+    // 1 Página must be translated in Spanish and keep Title/Icon/Grid inline inside items (not sidebar blocks)
+    const page1 = findBlock(visCh!.blocks, (b) => b.id.endsWith("MD-1_PB-1"));
+    expect(page1?.label).toBe("1 Página");
+    expect(page1?.blocks).toHaveLength(0);
+    expect(page1?.items.filter((i) => i.kind === "inlineBlock")).toHaveLength(3);
+
+    // 3 Control must be translated in Spanish with inline Title Grid at index 0 and zero bogus subblocks
+    const ctrl3 = findBlock(visCh!.blocks, (b) => b.id.includes("MD-2_M-4_r2") && b.id.endsWith("MD-2_PB-1"));
+    expect(ctrl3?.label).toBe("3 Control");
+    expect(ctrl3?.blocks).toHaveLength(0);
+    expect(ctrl3?.items[0]).toMatchObject({
+      kind: "inlineBlock",
+      layout: "Grid",
+      columns: [
+        expect.objectContaining({ width: "45%" }),
+        expect.objectContaining({ width: "35%" }),
+        expect.objectContaining({ width: "5%" }),
+        expect.objectContaining({ width: "15%" }),
+      ],
+    });
+    if (ctrl3?.items[0]?.kind === "inlineBlock") {
+      expect(ctrl3.items[0].items.map((it) => (it.kind === "separator" ? `${it.cell}:${it.text}` : `${it.cell}:${it.widget}`))).toEqual([
+        "1,1:Título",
+        "1,2:text",
+        "1,3:checkbox",
+        "1,4:Título diferente para ETS",
+      ]);
+    }
+
+    const ctrl3ParamLabels = ctrl3!.items
+      .filter((i): i is Extract<typeof i, { kind: "parameter" }> => i.kind === "parameter")
+      .map((p) => p.label);
+    expect(ctrl3ParamLabels).toEqual([
+      "Visualización",
+      "Función",
+      "Tipo de indicador",
+      "Icono off",
+      "Icono on",
+      "Log y gráfica",
+    ]);
+
+    const visParam = ctrl3!.items.find((i) => i.kind === "parameter" && i.label === "Visualización");
+    expect(visParam?.kind === "parameter" && visParam.isModified).toBe(false);
+
+    // Module ComObjects must be translated in Spanish without empty [] brackets
+    const co1056 = session.getComObject(1056);
+    expect(co1056?.label).toBe("[C3] Interruptor - Estado");
+    expect(co1056?.functionText).toBe("Estado de 1 bit");
+
+    // Seguridad must render Passwords and Security messages as inline Tables with translated Row headers
+    const secBlk = ui.channels.map((c) => findBlock(c.blocks, (b) => b.id.endsWith("_PB-97"))).find(Boolean);
+    expect(secBlk?.blocks).toHaveLength(0);
+    const secTables = secBlk?.items.filter((i) => i.kind === "inlineBlock" && i.layout === "Table") ?? [];
+    expect(secTables).toHaveLength(2);
+    if (secTables[0]?.kind === "inlineBlock") {
+      expect(secTables[0].rows?.map((r) => r.label)).toEqual(["Contraseña de nivel 1", "Contraseña de nivel 2"]);
+      expect(secTables[0].rows?.[1]?.collapseIfEmpty).toBe(true);
+    }
+  }, 30000);
 });
 
 describe("Enumeration Icon & IconFile ZIP resolution (synthetic .knxprod)", () => {
@@ -2004,5 +2090,197 @@ describe("Enumeration Icon & IconFile ZIP resolution (synthetic .knxprod)", () =
       colorGreen: `data:image/png;base64,${pngGreen.toString("base64")}`,
       looseRed: `data:image/png;base64,${pngLoose.toString("base64")}`,
     });
+  });
+
+  test("parses Inline Grid/Table ParameterBlocks, Rows/Columns/Cell, TypeRestriction UIHint, and ModuleDef translations", async () => {
+    const appXml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/20">
+  <ManufacturerData>
+    <Manufacturer RefId="M-0071">
+      <ApplicationPrograms>
+        <ApplicationProgram Id="M-0071_A-2000-01-0001" ApplicationNumber="8192" ApplicationVersion="1"
+          ProgramType="ApplicationProgram" MaskVersion="MV-07B0" Name="Inline Demo" DefaultLanguage="en-US">
+          <Static>
+            <Code><RelativeSegment Id="RS-1" Size="64" Offset="0" LoadStateMachine="4" /></Code>
+            <ParameterTypes>
+              <ParameterType Id="PT-Text" Name="Text16"><TypeText SizeInBit="128" /></ParameterType>
+              <ParameterType Id="PT-Check" Name="Check"><TypeNumber SizeInBit="1" Type="unsignedInt" minInclusive="0" maxInclusive="1" UIHint="CheckBox" /></ParameterType>
+              <ParameterType Id="PT-Mode" Name="Mode">
+                <TypeRestriction Base="Value" SizeInBit="8" UIHint="Buttons">
+                  <Enumeration Id="M-0071_A-2000-01-0001_PT-Mode_EN-0" Value="0" Text="Icon" />
+                  <Enumeration Id="M-0071_A-2000-01-0001_PT-Mode_EN-1" Value="1" Text="Text" />
+                </TypeRestriction>
+              </ParameterType>
+              <ParameterType Id="PT-Count" Name="Count"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="4" /></ParameterType>
+            </ParameterTypes>
+            <Parameters>
+              <Parameter Id="M-0071_A-2000-01-0001_P-1" Name="ctrlCount" ParameterType="PT-Count" Text="Controls" Value="2">
+                <Memory CodeSegment="RS-1" Offset="0" BitOffset="0" />
+              </Parameter>
+            </Parameters>
+            <ParameterRefs>
+              <ParameterRef Id="M-0071_A-2000-01-0001_P-1_R-1" RefId="M-0071_A-2000-01-0001_P-1" />
+            </ParameterRefs>
+            <ComObjectTable />
+            <ComObjectRefs />
+            <Allocators>
+              <Allocator Id="M-0071_A-2000-01-0001_L-1" Name="CtrlNum" Start="1" maxInclusive="10" />
+              <Allocator Id="M-0071_A-2000-01-0001_L-2" Name="CtrlObj" Start="10" maxInclusive="50" />
+            </Allocators>
+          </Static>
+          <ModuleDefs>
+            <ModuleDef Id="M-0071_A-2000-01-0001_MD-2" Name="Control">
+              <Arguments>
+                <Argument Id="M-0071_A-2000-01-0001_MD-2_A-1" Name="CtrlNum" Allocates="1" />
+                <Argument Id="M-0071_A-2000-01-0001_MD-2_A-2" Name="CtrlObj" Allocates="2" />
+              </Arguments>
+              <Static>
+                <Parameters>
+                  <Parameter Id="M-0071_A-2000-01-0001_MD-2_P-1" Name="ctrl[{{CtrlNum}}].title" ParameterType="PT-Text" Text="" Value="" />
+                  <Parameter Id="M-0071_A-2000-01-0001_MD-2_P-2" Name="ctrl[{{CtrlNum}}].diffEts" ParameterType="PT-Check" Text="" Value="0" />
+                  <Parameter Id="M-0071_A-2000-01-0001_MD-2_P-3" Name="ctrl[{{CtrlNum}}].indType" ParameterType="PT-Mode" Text="Indicator Type" Value="0" />
+                </Parameters>
+                <ParameterRefs>
+                  <ParameterRef Id="M-0071_A-2000-01-0001_MD-2_P-1_R-1" RefId="M-0071_A-2000-01-0001_MD-2_P-1" />
+                  <ParameterRef Id="M-0071_A-2000-01-0001_MD-2_P-2_R-2" RefId="M-0071_A-2000-01-0001_MD-2_P-2" />
+                  <ParameterRef Id="M-0071_A-2000-01-0001_MD-2_P-3_R-3" RefId="M-0071_A-2000-01-0001_MD-2_P-3" />
+                </ParameterRefs>
+                <ComObjectTable>
+                  <ComObject Id="M-0071_A-2000-01-0001_MD-2_O-1" Name="ctrl[{{CtrlNum}}].sw" Number="0" BaseNumber="M-0071_A-2000-01-0001_MD-2_A-2" Text="[C{{CtrlNum}}] Switch" FunctionText="Status" ObjectSize="1 Bit" CommunicationFlag="Enabled" />
+                </ComObjectTable>
+                <ComObjectRefs>
+                  <ComObjectRef Id="M-0071_A-2000-01-0001_MD-2_O-1_R-1" RefId="M-0071_A-2000-01-0001_MD-2_O-1" Text="[C{{CtrlNum}}][{{0}}] Switch - Status" FunctionText="1-Bit Indicator" TextParameterRefId="M-0071_A-2000-01-0001_MD-2_P-1_R-1" />
+                </ComObjectRefs>
+              </Static>
+              <Dynamic>
+                <ParameterBlock Id="M-0071_A-2000-01-0001_MD-2_PB-1" Name="Ctrl" Text="{{CtrlNum}}  {{0:Control}}" TextParameterRefId="M-0071_A-2000-01-0001_MD-2_P-1_R-1">
+                  <ParameterBlock Id="M-0071_A-2000-01-0001_MD-2_PB-2" Name="Title" Text="Title" Inline="true" Layout="Grid">
+                    <Rows><Row Id="M-0071_A-2000-01-0001_MD-2_PB-2_R-1" Name="Row 1" /></Rows>
+                    <Columns>
+                      <Column Id="M-0071_A-2000-01-0001_MD-2_PB-2_C-1" Width="45%" />
+                      <Column Id="M-0071_A-2000-01-0001_MD-2_PB-2_C-2" Width="35%" />
+                      <Column Id="M-0071_A-2000-01-0001_MD-2_PB-2_C-3" Width="5%" />
+                      <Column Id="M-0071_A-2000-01-0001_MD-2_PB-2_C-4" Width="15%" />
+                    </Columns>
+                    <ParameterSeparator Id="M-0071_A-2000-01-0001_MD-2_PS-1" Text="Title" Cell="1,1" />
+                    <ParameterRefRef RefId="M-0071_A-2000-01-0001_MD-2_P-1_R-1" Cell="1,2" />
+                    <ParameterRefRef RefId="M-0071_A-2000-01-0001_MD-2_P-2_R-2" Cell="1,3" />
+                    <ParameterSeparator Id="M-0071_A-2000-01-0001_MD-2_PS-2" Text="Different Title for ETS" Cell="1,4" />
+                  </ParameterBlock>
+                  <ParameterBlock Id="M-0071_A-2000-01-0001_MD-2_PB-3" Name="Modes" Text="" Inline="true" Layout="Table">
+                    <Rows>
+                      <Row Id="M-0071_A-2000-01-0001_MD-2_PB-3_R-1" Text="Indicator Row" />
+                      <Row Id="M-0071_A-2000-01-0001_MD-2_PB-3_R-2" Text="Empty Row" CollapseIfEmpty="true" />
+                    </Rows>
+                    <Columns>
+                      <Column Id="M-0071_A-2000-01-0001_MD-2_PB-3_C-1" Text="Option" Width="60%" />
+                    </Columns>
+                    <ParameterRefRef RefId="M-0071_A-2000-01-0001_MD-2_P-3_R-3" Cell="1,1" />
+                  </ParameterBlock>
+                  <ComObjectRefRef RefId="M-0071_A-2000-01-0001_MD-2_O-1_R-1" />
+                </ParameterBlock>
+              </Dynamic>
+            </ModuleDef>
+          </ModuleDefs>
+          <Dynamic>
+            <Channel Id="M-0071_A-2000-01-0001_CH-1" Name="Vis" Text="Visualisation">
+              <ParameterBlock Id="M-0071_A-2000-01-0001_PB-1" Name="Controls" Text="Controls">
+                <ParameterRefRef RefId="M-0071_A-2000-01-0001_P-1_R-1" />
+                <Repeat Id="M-0071_A-2000-01-0001_X-1" ParameterRefId="M-0071_A-2000-01-0001_P-1_R-1">
+                  <Module Id="M-0071_A-2000-01-0001_MD-2_M-4" RefId="M-0071_A-2000-01-0001_MD-2">
+                    <NumericArg RefId="M-0071_A-2000-01-0001_MD-2_A-1" AllocatorRefId="M-0071_A-2000-01-0001_L-1" />
+                    <NumericArg RefId="M-0071_A-2000-01-0001_MD-2_A-2" AllocatorRefId="M-0071_A-2000-01-0001_L-2" />
+                  </Module>
+                </Repeat>
+              </ParameterBlock>
+            </Channel>
+          </Dynamic>
+        </ApplicationProgram>
+      </ApplicationPrograms>
+      <Languages>
+        <Language Identifier="es-ES">
+          <TranslationUnit RefId="M-0071_A-2000-01-0001">
+            <TranslationElement RefId="M-0071_A-2000-01-0001_CH-1"><Translation AttributeName="Text" Text="Visualización" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_PB-1"><Translation AttributeName="Text" Text="Controles" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_PB-1"><Translation AttributeName="Text" Text="{{CtrlNum}}  {{0:Control}}" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_PB-2"><Translation AttributeName="Text" Text="Título" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_PS-1"><Translation AttributeName="Text" Text="Título" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_PS-2"><Translation AttributeName="Text" Text="Título diferente para ETS" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_PB-3_R-1"><Translation AttributeName="Text" Text="Fila indicador" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_PB-3_R-2"><Translation AttributeName="Text" Text="Fila vacía" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_PB-3_C-1"><Translation AttributeName="Text" Text="Opción" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_P-3"><Translation AttributeName="Text" Text="Tipo de indicador" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_PT-Mode_EN-0"><Translation AttributeName="Text" Text="Icono" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_PT-Mode_EN-1"><Translation AttributeName="Text" Text="Texto" /></TranslationElement>
+            <TranslationElement RefId="M-0071_A-2000-01-0001_MD-2_O-1_R-1">
+              <Translation AttributeName="Text" Text="[C{{CtrlNum}}][{{0}}] Interruptor - Estado" />
+              <Translation AttributeName="FunctionText" Text="Estado de 1 bit" />
+            </TranslationElement>
+          </TranslationUnit>
+        </Language>
+      </Languages>
+    </Manufacturer>
+  </ManufacturerData>
+</KNX>`;
+
+    const zip = new ZipWriter();
+    zip.addBuffer("M-0071/M-0071_A-2000-01-0001.xml", Buffer.from(appXml, "utf8"));
+    const parsed = await KnxProdParser.parseBuffer(zip.toBuffer(), { language: "es-ES" }, "inline-demo.knxprod");
+    const session = new DeviceConfigSession(parsed);
+    const ui = session.getUiState();
+
+    expect(JSON.parse(JSON.stringify(ui))).toEqual(ui);
+    const ctrlBlocks = ui.channels[0].blocks[0].blocks;
+    expect(ctrlBlocks.map((b) => b.label)).toEqual(["1 Control", "2 Control"]);
+    // Inline Grid and Table blocks MUST NOT appear in nav tree blocks
+    expect(ctrlBlocks[1].blocks).toHaveLength(0);
+    expect(ctrlBlocks[1].items).toHaveLength(2);
+
+    const gridItem = ctrlBlocks[1].items[0];
+    expect(gridItem.kind).toBe("inlineBlock");
+    if (gridItem.kind === "inlineBlock") {
+      expect(gridItem.layout).toBe("Grid");
+      expect(gridItem.label).toBe("Título");
+      expect(gridItem.columns?.map((c) => c.width)).toEqual(["45%", "35%", "5%", "15%"]);
+      expect(gridItem.items.map((it) => (it.kind === "separator" ? `${it.cell}:${it.text}` : `${it.cell}:${it.widget}`))).toEqual([
+        "1,1:Título",
+        "1,2:text",
+        "1,3:checkbox",
+        "1,4:Título diferente para ETS",
+      ]);
+    }
+
+    const tableItem = ctrlBlocks[1].items[1];
+    expect(tableItem.kind).toBe("inlineBlock");
+    if (tableItem.kind === "inlineBlock") {
+      expect(tableItem.layout).toBe("Table");
+      expect(tableItem.label).toBe("");
+      expect(tableItem.rows).toEqual([
+        expect.objectContaining({ label: "Fila indicador" }),
+        expect.objectContaining({ label: "Fila vacía", collapseIfEmpty: true }),
+      ]);
+      expect(tableItem.columns).toEqual([expect.objectContaining({ label: "Opción", width: "60%" })]);
+      const indField = tableItem.items[0];
+      expect(indField.kind).toBe("parameter");
+      if (indField.kind === "parameter") {
+        expect(indField.label).toBe("Tipo de indicador");
+        expect(indField.uiHint).toBe("Buttons");
+        expect(indField.cell).toBe("1,1");
+        expect(indField.options?.map((o) => o.label)).toEqual(["Icono", "Texto"]);
+      }
+    }
+
+    // Empty TextParameterRefId drops empty [] brackets; setting a title populates [Luz Salón]
+    expect(session.getComObject(12)?.label).toBe("[C2] Interruptor - Estado");
+    expect(session.getComObject(12)?.functionText).toBe("Estado de 1 bit");
+
+    session.setParameter("ctrl[2].title", "Luz Salón");
+    expect(session.getComObject(12)?.label).toBe("[C2][Luz Salón] Interruptor - Estado");
+    expect(session.getUiState().channels[0].blocks[0].blocks[1].label).toBe("2 Luz Salón");
+
+    // Setting back to default value clears isModified
+    session.setParameter("ctrl[2].title", "");
+    const titleField = session.getParameter("ctrl[2].title");
+    expect(titleField?.isModified).toBe(false);
   });
 });

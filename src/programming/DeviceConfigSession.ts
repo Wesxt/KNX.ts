@@ -38,8 +38,12 @@ import {
   SerializedDeviceConfig,
   SerializedDeviceSecurityConfig,
   SerializedGroupObjectLink,
+  UiBlockItem,
   UiChannelNode,
   UiComObject,
+  UiInlineBlockItem,
+  UiLayoutColumn,
+  UiLayoutRow,
   UiParameterBlockNode,
   UiParameterField,
   UiParameterOption,
@@ -167,6 +171,8 @@ export class DeviceConfigSession {
   private evaluated!: EvaluatedApplicationState;
   private cachedUiState: DeviceUiState | null = null;
   private cachedUiStateIncludeAccessNone = false;
+  private moduleArgNamesByInstanceKey = new Map<string, Map<string, number>>();
+  private moduleInstanceKeysLongestFirst: string[] = [];
   private hasInvalidDraftGroupAddress = false;
   private fallbackIconReader: ((iconName: string, iconFileRefId?: string) => KnxExtractedBaggage | undefined) | null =
     null;
@@ -332,6 +338,7 @@ export class DeviceConfigSession {
     }
 
     this.evaluated = DynamicEvaluator.evaluate(this.app, cfg);
+    this.rebuildModuleTranslationIndex();
     this.hasInvalidDraftGroupAddress = invalidGaWarnings.length > 0;
     if (invalidGaWarnings.length > 0) {
       this.evaluated.warnings.push(...invalidGaWarnings);
@@ -339,20 +346,88 @@ export class DeviceConfigSession {
     this.cachedUiState = null;
   }
 
+  private rebuildModuleTranslationIndex(): void {
+    this.moduleArgNamesByInstanceKey.clear();
+    const appIdPrefix = `${this.app.id}_`;
+    for (const mod of this.evaluated.instantiatedModules) {
+      const modDef = this.app.moduleDefs.get(mod.moduleDefId);
+      const argNames = new Map<string, number>();
+      if (modDef) {
+        const argNameByShortId = new Map<string, string>();
+        for (const argDef of modDef.arguments) {
+          if (!argDef.name) continue;
+          const shortId = argDef.id.startsWith(appIdPrefix) ? argDef.id.slice(appIdPrefix.length) : argDef.id;
+          argNameByShortId.set(shortId, argDef.name);
+          argNameByShortId.set(argDef.id, argDef.name);
+        }
+        for (const a of mod.arguments) {
+          const name = argNameByShortId.get(a.refId);
+          if (name) argNames.set(name, a.resolvedNumber);
+        }
+      }
+      this.moduleArgNamesByInstanceKey.set(mod.instanceKey, argNames);
+    }
+    this.moduleInstanceKeysLongestFirst = Array.from(this.moduleArgNamesByInstanceKey.keys()).sort(
+      (a, b) => b.length - a.length,
+    );
+  }
+
   // ============================================================================
   // Translation & Label Helpers
   // ============================================================================
+
+  private substituteModuleArgs(text: string, argNames?: Map<string, number>): string {
+    if (!argNames || argNames.size === 0 || !text.includes("{{")) return text;
+    return text.replace(/\{\{([^}]+)\}\}/g, (match, key: string) => {
+      const val = argNames.get(key.trim());
+      return val !== undefined ? String(val) : match;
+    });
+  }
+
+  private resolveModuleTemplateRef(refId: string): { templateId: string; argNames?: Map<string, number> } | null {
+    // Fast O(1) path for standard KNX IDs: "<instanceKey>_<appId>_<localId>"
+    if (this.app.id) {
+      const appMarker = `_${this.app.id}_`;
+      const markerIdx = refId.lastIndexOf(appMarker);
+      if (markerIdx > 0) {
+        const instanceKey = refId.slice(0, markerIdx);
+        const templateId = refId.slice(markerIdx + 1);
+        const argNames = this.moduleArgNamesByInstanceKey.get(instanceKey);
+        if (argNames) {
+          return { templateId, argNames };
+        }
+      }
+    }
+
+    // Fallback for custom/synthetic IDs whose local template ID does not repeat app.id
+    for (const instanceKey of this.moduleInstanceKeysLongestFirst) {
+      if (refId.length > instanceKey.length + 1 && refId.startsWith(instanceKey) && refId[instanceKey.length] === "_") {
+        return {
+          templateId: refId.slice(instanceKey.length + 1),
+          argNames: this.moduleArgNamesByInstanceKey.get(instanceKey),
+        };
+      }
+    }
+
+    // Legacy fallback: find the LAST "_M-" segment (matching manufacturer prefix, not "_M-4" module ID)
+    const lastMarker = refId.lastIndexOf("_M-");
+    if (lastMarker > 0) {
+      return { templateId: refId.slice(lastMarker + 1) };
+    }
+    return null;
+  }
 
   private translate(refId: string | undefined, attr: string, fallback: string): string {
     if (!refId || !this.app.translations) return fallback;
     const direct = this.app.translations.get(refId)?.[attr];
     if (direct !== undefined) return direct;
-    // Support module-instantiated IDs like "MOD_r0_M-0071_A-..."
-    const markerIdx = refId.indexOf("_M-");
-    if (markerIdx !== -1) {
-      const stripped = refId.slice(markerIdx + 1);
-      const fromTemplate = this.app.translations.get(stripped)?.[attr];
-      if (fromTemplate !== undefined) return fromTemplate;
+    // Support module-instantiated IDs like "M-0071_A-..._MD-2_M-4_r2_M-0071_A-..._MD-2_P-4"
+    const resolved = this.resolveModuleTemplateRef(refId);
+    if (resolved) {
+      const fromTemplate = this.app.translations.get(resolved.templateId)?.[attr];
+      if (fromTemplate !== undefined) {
+        return this.substituteModuleArgs(fromTemplate, resolved.argNames);
+      }
     }
     return fallback;
   }
@@ -360,9 +435,16 @@ export class DeviceConfigSession {
   private applyTextParam(text: string, textParamRefId?: string): string {
     if (!textParamRefId || !text.includes("{{0")) return text;
     const val = this.evaluated.parameterRefValues.get(textParamRefId) ?? "";
-    return text.replace(/\{\{0(?::([^}]*))?\}\}/g, (_m, fallback: string | undefined) =>
-      val !== "" ? val : (fallback ?? ""),
-    );
+    return text
+      .replace(/\[\{\{0(?::([^}]*))?\}\}\]/g, (_m, fallback: string | undefined) => {
+        const resolved = val !== "" ? val : (fallback ?? "");
+        return resolved !== "" ? `[${resolved}]` : "";
+      })
+      .replace(/\{\{0(?::([^}]*))?\}\}/g, (_m, fallback: string | undefined) =>
+        val !== "" ? val : (fallback ?? ""),
+      )
+      .replace(/\s{2,}/g, " ")
+      .trim();
   }
 
   // ============================================================================
@@ -509,6 +591,7 @@ export class DeviceConfigSession {
       repeatPrefix: string,
       currentChannel: UiChannelNode | null,
       currentBlock: UiParameterBlockNode | null,
+      currentItemsTarget: UiBlockItem[] | null,
     ): void => {
       for (const node of nodes) {
         switch (node.type) {
@@ -529,9 +612,49 @@ export class DeviceConfigSession {
                 blocks: [],
                 items: [],
               };
-              walkNodes(node.children, repeatPrefix, ch, null);
+              walkNodes(node.children, repeatPrefix, ch, null, ch.items);
               if (ch.blocks.length > 0 || ch.items.length > 0) {
                 channels.push(ch);
+              }
+            } else if (node.inline) {
+              // Inline ParameterBlock (List / Grid / Table): rendered inside the enclosing block/inline block, NOT as a nav tree node
+              const targetCh = currentChannel ?? ensureRootChannel();
+              const rawName = node.name ?? `InlineBlock ${++anonCounter}`;
+              const rawText = node.text ?? "";
+              const translated = this.applyTextParam(this.translate(node.id, "Text", rawText), node.textParameterRefId);
+              const rows: UiLayoutRow[] | undefined =
+                node.rows && node.rows.length > 0
+                  ? node.rows.map((r) => ({
+                      ...(r.id ? { id: r.id } : {}),
+                      ...(r.name ? { name: r.name } : {}),
+                      label: r.text !== undefined ? this.translate(r.id, "Text", r.text) : "",
+                      ...(r.collapseIfEmpty ? { collapseIfEmpty: true } : {}),
+                    }))
+                  : undefined;
+              const columns: UiLayoutColumn[] | undefined =
+                node.columns && node.columns.length > 0
+                  ? node.columns.map((c) => ({
+                      ...(c.id ? { id: c.id } : {}),
+                      ...(c.name ? { name: c.name } : {}),
+                      label: c.text !== undefined ? this.translate(c.id, "Text", c.text) : "",
+                      ...(c.width ? { width: c.width } : {}),
+                    }))
+                  : undefined;
+              const inlineBlk: UiInlineBlockItem = {
+                kind: "inlineBlock",
+                id: node.id ?? `inline_${++anonCounter}`,
+                name: rawName,
+                label: translated,
+                layout: node.layout ?? "List",
+                ...(node.cell ? { cell: node.cell } : {}),
+                ...(rows ? { rows } : {}),
+                ...(columns ? { columns } : {}),
+                items: [],
+              };
+              walkNodes(node.children, repeatPrefix, targetCh, currentBlock, inlineBlk.items);
+              if (inlineBlk.items.length > 0) {
+                const targetItems = currentItemsTarget ?? currentBlock?.items ?? targetCh.items;
+                targetItems.push(inlineBlk);
               }
             } else {
               // ParameterBlock / ComObjectParameterBlock
@@ -546,7 +669,7 @@ export class DeviceConfigSession {
                 items: [],
                 blocks: [],
               };
-              walkNodes(node.children, repeatPrefix, targetCh, blk);
+              walkNodes(node.children, repeatPrefix, targetCh, blk, blk.items);
               if (blk.items.length > 0 || blk.blocks.length > 0) {
                 if (currentBlock) {
                   currentBlock.blocks.push(blk);
@@ -565,12 +688,15 @@ export class DeviceConfigSession {
               node.indentLevel ?? 0,
               currentChannel?.id,
               currentBlock?.id,
+              node.cell,
             );
             if (!field) break;
             if (field.access === "None" && !includeAccessNone) break;
             seenParamRefIds.add(node.refId);
             flatParameters.push(field);
-            if (currentBlock) {
+            if (currentItemsTarget) {
+              currentItemsTarget.push(field);
+            } else if (currentBlock) {
               currentBlock.items.push(field);
             } else {
               (currentChannel ?? ensureRootChannel()).items.push(field);
@@ -585,9 +711,12 @@ export class DeviceConfigSession {
               id: node.id,
               text,
               uiHint: node.uiHint,
+              ...(node.cell ? { cell: node.cell } : {}),
             };
             if (sep.text || sep.uiHint) {
-              if (currentBlock) {
+              if (currentItemsTarget) {
+                currentItemsTarget.push(sep);
+              } else if (currentBlock) {
                 currentBlock.items.push(sep);
               } else if (currentChannel) {
                 currentChannel.items.push(sep);
@@ -602,13 +731,13 @@ export class DeviceConfigSession {
             for (const w of node.whens) {
               if (!w.isDefault && matchesWhenTest(testVal, w.test)) {
                 matchedAny = true;
-                walkNodes(w.children, repeatPrefix, currentChannel, currentBlock);
+                walkNodes(w.children, repeatPrefix, currentChannel, currentBlock, currentItemsTarget);
               }
             }
             if (!matchedAny) {
               for (const w of node.whens) {
                 if (w.isDefault) {
-                  walkNodes(w.children, repeatPrefix, currentChannel, currentBlock);
+                  walkNodes(w.children, repeatPrefix, currentChannel, currentBlock, currentItemsTarget);
                 }
               }
             }
@@ -623,7 +752,7 @@ export class DeviceConfigSession {
             }
             for (let idx = 0; idx < count; idx++) {
               const nextPrefix = repeatPrefix ? `${repeatPrefix}_r${idx}` : `r${idx}`;
-              walkNodes(node.children, nextPrefix, currentChannel, currentBlock);
+              walkNodes(node.children, nextPrefix, currentChannel, currentBlock, currentItemsTarget);
             }
             break;
           }
@@ -632,7 +761,7 @@ export class DeviceConfigSession {
             const instanceKey = repeatPrefix ? `${node.id}_${repeatPrefix}` : node.id;
             const expanded = this.evaluated.expandedModules.get(instanceKey);
             if (expanded) {
-              walkNodes(expanded, repeatPrefix, currentChannel, currentBlock);
+              walkNodes(expanded, repeatPrefix, currentChannel, currentBlock, currentItemsTarget);
             }
             break;
           }
@@ -644,7 +773,7 @@ export class DeviceConfigSession {
       }
     };
 
-    walkNodes(this.app.dynamic, "", null, null);
+    walkNodes(this.app.dynamic, "", null, null, null);
 
     // Build sorted active ComObjects with translated labels & effective security
     const comObjects = this.buildUiComObjects();
@@ -710,6 +839,7 @@ export class DeviceConfigSession {
     indentLevel: number,
     channelId?: string,
     blockId?: string,
+    cell?: string,
   ): UiParameterField | null {
     const ref = this.evaluated.allParameterRefs.get(paramRefId);
     const param = ref ? this.evaluated.allParameters.get(ref.refId) : this.evaluated.allParameters.get(paramRefId);
@@ -735,6 +865,7 @@ export class DeviceConfigSession {
     const detail = paramType?.detail;
 
     let options: UiParameterOption[] | undefined;
+    let uiHint: string | undefined;
     let sizeInBit: number | undefined;
     let numberType: "unsignedInt" | "signedInt" | "float" | undefined;
     let floatEncoding: string | undefined;
@@ -751,6 +882,7 @@ export class DeviceConfigSession {
       switch (detail.kind) {
         case "Restriction":
           sizeInBit = detail.sizeInBit;
+          uiHint = detail.uiHint;
           options = detail.enumerations.map((e) => ({
             id: e.id,
             value: e.value,
@@ -765,6 +897,7 @@ export class DeviceConfigSession {
           numberType = detail.numberType;
           min = detail.minInclusive;
           max = detail.maxInclusive;
+          uiHint = detail.uiHint;
           break;
         case "Float":
           sizeInBit = detail.sizeInBit;
@@ -808,6 +941,7 @@ export class DeviceConfigSession {
       access,
       readOnly: access !== "ReadWrite",
       widget,
+      ...(uiHint ? { uiHint } : {}),
       typeKind: detail?.kind ?? "None",
       sizeInBit,
       numberType,
@@ -822,9 +956,10 @@ export class DeviceConfigSession {
       baggageRefId,
       options,
       indentLevel,
+      ...(cell ? { cell } : {}),
       value,
       defaultValue,
-      isModified: value !== defaultValue || this.evaluated.modifiedParameterIds.has(param.id),
+      isModified: value !== defaultValue,
       channelId,
       blockId,
     };

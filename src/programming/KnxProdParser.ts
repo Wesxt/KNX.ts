@@ -962,8 +962,8 @@ export async function parseApplicationProgramStream(
       if (tag === "ApplicationProgram" && options.applicationId && attrs.Id !== options.applicationId) {
         return true;
       }
-      // Skip purely layout/binary metadata not needed for parameterization or programming
-      if (tag === "Rows" || tag === "Columns" || tag === "Button" || tag === "HelpContext" || tag === "Baggages") {
+      // Skip purely binary/help metadata not needed for parameterization or programming
+      if (tag === "Button" || tag === "HelpContext" || tag === "Baggages") {
         return true;
       }
       return false;
@@ -1092,6 +1092,7 @@ export async function parseApplicationProgramStream(
             type: "ParameterRefRef",
             refId: attrs.RefId,
             indentLevel: parseIntOpt(attrs.IndentLevel),
+            ...(attrs.Cell ? { cell: attrs.Cell } : {}),
           });
         } else if (tag === "ComObjectRefRef" && attrs.RefId) {
           pushDynChild({
@@ -1139,13 +1140,48 @@ export async function parseApplicationProgramStream(
             id: attrs.Id,
             text: attrs.Text ?? "",
             uiHint: attrs.UIHint,
+            ...(attrs.Cell ? { cell: attrs.Cell } : {}),
           });
+        } else if (tag === "Row") {
+          for (let i = dynStack.length - 1; i >= 0; i--) {
+            const frame = dynStack[i];
+            if (frame.kind === "Container") {
+              if (!frame.node.rows) frame.node.rows = [];
+              frame.node.rows.push({
+                ...(attrs.Id ? { id: attrs.Id } : {}),
+                ...(attrs.Name ? { name: attrs.Name } : {}),
+                ...(attrs.Text !== undefined ? { text: attrs.Text } : {}),
+                ...(attrs.CollapseIfEmpty !== undefined
+                  ? { collapseIfEmpty: parseBool(attrs.CollapseIfEmpty, false) }
+                  : {}),
+              });
+              break;
+            }
+          }
+        } else if (tag === "Column") {
+          for (let i = dynStack.length - 1; i >= 0; i--) {
+            const frame = dynStack[i];
+            if (frame.kind === "Container") {
+              if (!frame.node.columns) frame.node.columns = [];
+              frame.node.columns.push({
+                ...(attrs.Id ? { id: attrs.Id } : {}),
+                ...(attrs.Name ? { name: attrs.Name } : {}),
+                ...(attrs.Text !== undefined ? { text: attrs.Text } : {}),
+                ...(attrs.Width ? { width: attrs.Width } : {}),
+              });
+              break;
+            }
+          }
         } else if (
           tag === "Channel" ||
           tag === "ChannelIndependentBlock" ||
           tag === "ParameterBlock" ||
           tag === "ComObjectParameterBlock"
         ) {
+          const layout =
+            attrs.Layout === "Grid" || attrs.Layout === "Table" || attrs.Layout === "List"
+              ? attrs.Layout
+              : undefined;
           const container: Extract<KnxDynamicNode, { type: "Container" }> = {
             type: "Container",
             tag,
@@ -1154,6 +1190,9 @@ export async function parseApplicationProgramStream(
             text: attrs.Text,
             textParameterRefId: attrs.TextParameterRefId,
             access: attrs.Access,
+            ...(attrs.Inline !== undefined ? { inline: parseBool(attrs.Inline, false) } : {}),
+            ...(layout ? { layout } : {}),
+            ...(attrs.Cell ? { cell: attrs.Cell } : {}),
             children: [],
           };
           pushDynChild(container);
@@ -1335,6 +1374,7 @@ export async function parseApplicationProgramStream(
             base: attrs.Base === "BinaryValue" ? "BinaryValue" : "Value",
             sizeInBit: parseIntOpt(attrs.SizeInBit) ?? 8,
             enumerations: enums,
+            ...(attrs.UIHint ? { uiHint: attrs.UIHint } : {}),
           };
           return;
         }
@@ -1358,6 +1398,7 @@ export async function parseApplicationProgramStream(
             sizeInBit,
             minInclusive: parseFloatOpt(attrs.minInclusive),
             maxInclusive: parseFloatOpt(attrs.maxInclusive),
+            ...(attrs.DisplayFormat ? { displayFormat: attrs.DisplayFormat } : {}),
           };
           return;
         }

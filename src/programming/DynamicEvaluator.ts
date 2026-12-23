@@ -364,10 +364,22 @@ export class DynamicEvaluator {
               ...n,
               id: n.id ? `${instancePrefix}_${n.id}` : undefined,
               name: n.name ? substituteTemplate(n.name, argNames) : undefined,
-              text: n.text ? substituteTemplate(n.text, argNames) : undefined,
+              text: n.text !== undefined ? substituteTemplate(n.text, argNames) : undefined,
               textParameterRefId: n.textParameterRefId
                 ? remapId(instancePrefix, n.textParameterRefId, modDef)
                 : undefined,
+              rows: n.rows?.map((r) => ({
+                ...r,
+                id: r.id ? `${instancePrefix}_${r.id}` : undefined,
+                name: r.name ? substituteTemplate(r.name, argNames) : undefined,
+                text: r.text !== undefined ? substituteTemplate(r.text, argNames) : undefined,
+              })),
+              columns: n.columns?.map((c) => ({
+                ...c,
+                id: c.id ? `${instancePrefix}_${c.id}` : undefined,
+                name: c.name ? substituteTemplate(c.name, argNames) : undefined,
+                text: c.text !== undefined ? substituteTemplate(c.text, argNames) : undefined,
+              })),
               children: cloneDynamicWithRemap(n.children, instancePrefix, modDef, argNames),
             };
           case "Separator":
@@ -391,6 +403,7 @@ export class DynamicEvaluator {
               type: "ParameterRefRef",
               refId: remapId(instancePrefix, n.refId, modDef),
               indentLevel: n.indentLevel,
+              ...(n.cell ? { cell: n.cell } : {}),
             };
           case "ComObjectRefRef":
             return {
@@ -761,9 +774,16 @@ export class DynamicEvaluator {
       if (cor.textParameterRefId) {
         const subVal = getRefValue(cor.textParameterRefId);
         const replacePlaceholder = (s: string) =>
-          s.replace(/\{\{0(?::([^}]*))?\}\}/g, (_m, fallback: string | undefined) =>
-            subVal !== "" ? subVal : (fallback ?? ""),
-          );
+          s
+            .replace(/\[\{\{0(?::([^}]*))?\}\}\]/g, (_m, fallback: string | undefined) => {
+              const resolved = subVal !== "" ? subVal : (fallback ?? "");
+              return resolved !== "" ? `[${resolved}]` : "";
+            })
+            .replace(/\{\{0(?::([^}]*))?\}\}/g, (_m, fallback: string | undefined) =>
+              subVal !== "" ? subVal : (fallback ?? ""),
+            )
+            .replace(/\s{2,}/g, " ")
+            .trim();
         text = replacePlaceholder(text);
         functionText = replacePlaceholder(functionText);
       }
