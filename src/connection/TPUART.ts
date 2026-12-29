@@ -66,6 +66,8 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
   private initTimer: NodeJS.Timeout | null = null;
   private initRetryCount: number = 0;
   private isBusmonitorMode: boolean = false;
+  private _cachedIaStr: string = "";
+  private ownIaInt: number = -1;
 
   constructor(options: TPUARTOptions) {
     super(options);
@@ -141,7 +143,9 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
         } else {
           const rawCemi = CEMIAdapter.tp1ToCemi(frame);
           if (rawCemi) {
-            this.emit("raw_indication", rawCemi.toBuffer());
+            if (this.listenerCount("raw_indication") > 0) {
+              this.emit("raw_indication", rawCemi.toBuffer());
+            }
             const cemi = this.processIncomingCemi(rawCemi);
             if (cemi) {
               this.emit("indication", cemi);
@@ -163,6 +167,23 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
     });
   }
 
+  private getOwnIaInt(): number {
+    const ia = this.individualAddress;
+    if (ia !== this._cachedIaStr) {
+      this._cachedIaStr = ia;
+      if (ia) {
+        try {
+          this.ownIaInt = KNXHelper.addressToUint16(ia);
+        } catch {
+          this.ownIaInt = -1;
+        }
+      } else {
+        this.ownIaInt = -1;
+      }
+    }
+    return this.ownIaInt;
+  }
+
   /**
    * Sends real-time `U_AckInformation` (`0x10`/`0x11`) as soon as the TP1 destination address
    * and address-type bits have been received (byte 6 of both Standard and Extended TP1 frames).
@@ -176,15 +197,20 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
     if (
       this.lastSentFrame &&
       this.lastSentFrame.length >= prefix.length &&
-      (prefix[0] & ~0x20) === (this.lastSentFrame[0] & ~0x20) &&
-      prefix.subarray(1).equals(this.lastSentFrame.subarray(1, prefix.length))
+      (prefix[0] & ~0x20) === (this.lastSentFrame[0] & ~0x20)
     ) {
-      return;
+      let match = true;
+      for (let i = 1; i < prefix.length; i++) {
+        if (prefix[i] !== this.lastSentFrame[i]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return;
     }
 
     const controlByte = isExtended ? prefix[1] : prefix[5];
     const isGroup = (controlByte & 0x80) !== 0;
-    const destBuf = isExtended ? prefix.subarray(4, 6) : prefix.subarray(3, 5);
 
     let shouldAck = false;
     if (isGroup && this.options.ackGroup) {
@@ -192,14 +218,13 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
     } else if (!isGroup) {
       if (this.options.ackIndividual) {
         shouldAck = true;
-      } else if (this.individualAddress) {
-        try {
-          const ownIaBuf = KNXHelper.GetAddress_(this.individualAddress);
-          if (destBuf.equals(ownIaBuf)) {
+      } else {
+        const ownIa = this.getOwnIaInt();
+        if (ownIa >= 0) {
+          const destInt = isExtended ? (prefix[4] << 8) | prefix[5] : (prefix[3] << 8) | prefix[4];
+          if (destInt === ownIa) {
             shouldAck = true;
           }
-        } catch {
-          /* ignore invalid IA */
         }
       }
     }
@@ -370,15 +395,23 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
     }
   }
 
+  private static isLikelyCemiLData(buf: Buffer): boolean {
+    if (buf.length < 10) return false;
+    const mc = buf[0];
+    return (mc === 0x11 || mc === 0x29 || mc === 0x2e) && buf.length >= 10 + buf[1];
+  }
+
   async send(data: Buffer | CEMIInstance): Promise<void> {
     if (this.fsm.state !== TPUARTState.ONLINE) throw new Error("TPUART offline");
 
     let cemiObj: CEMIInstance | undefined = undefined;
     if (Buffer.isBuffer(data)) {
-      try {
-        cemiObj = CEMI.fromBuffer(data);
-      } catch {
-        /* empty */
+      if (TPUARTConnection.isLikelyCemiLData(data)) {
+        try {
+          cemiObj = CEMI.fromBuffer(data);
+        } catch {
+          /* empty */
+        }
       }
     } else {
       cemiObj = data;
@@ -402,10 +435,17 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
     const wireData = this.prepareOutgoingCemi(data);
     let frame: Buffer | null = null;
     if (Buffer.isBuffer(wireData)) {
-      try {
-        const parsedWireCemi = CEMI.fromBuffer(wireData);
-        frame = CEMIAdapter.cemiToTp1(parsedWireCemi);
-      } catch {
+      if (wireData === data && cemiObj) {
+        frame = CEMIAdapter.cemiToTp1(cemiObj);
+      } else if (TPUARTConnection.isLikelyCemiLData(wireData)) {
+        try {
+          const parsedWireCemi = CEMI.fromBuffer(wireData);
+          frame = CEMIAdapter.cemiToTp1(parsedWireCemi);
+        } catch {
+          // Already a raw TP1 LPDU buffer (starts with CTRL1 and ends with FCS)
+          frame = wireData;
+        }
+      } else {
         // Already a raw TP1 LPDU buffer (starts with CTRL1 and ends with FCS)
         frame = wireData;
       }
@@ -479,22 +519,25 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
    * up to 263 octets such as KNX Data Secure management / large payloads).
    */
   public static encodeUartServices(telegram: Buffer): Buffer {
-    if (telegram.length === 0 || telegram.length > 263) {
-      throw new Error(`Invalid TP1 telegram length for TP-UART: ${telegram.length} (expected 1..263)`);
+    const tlen = telegram.length;
+    if (tlen === 0 || tlen > 263) {
+      throw new Error(`Invalid TP1 telegram length for TP-UART: ${tlen} (expected 1..263)`);
     }
-    const bytes: number[] = [];
+    const outLen = tlen * 2 + ((tlen - 1) >> 6);
+    const out = Buffer.alloc(outLen);
+    let pos = 0;
     let currentPage = 0;
-    for (let i = 0; i < telegram.length; i++) {
+    const lastIdx = tlen - 1;
+    for (let i = 0; i < tlen; i++) {
       const page = i >> 6;
       if (page !== currentPage) {
-        bytes.push(UART_SERVICES.LDATA_OFFSET | (page & 0x07));
+        out[pos++] = UART_SERVICES.LDATA_OFFSET | (page & 0x07);
         currentPage = page;
       }
-      const ctrl =
-        i === telegram.length - 1 ? UART_SERVICES.LDATA_END | (i & 0x3f) : UART_SERVICES.LDATA_START | (i & 0x3f);
-      bytes.push(ctrl, telegram[i]);
+      out[pos++] = (i === lastIdx ? UART_SERVICES.LDATA_END : UART_SERVICES.LDATA_START) | (i & 0x3f);
+      out[pos++] = telegram[i];
     }
-    return Buffer.from(bytes);
+    return out;
   }
 
   private toUartServices(telegram: Buffer): Buffer {
@@ -623,22 +666,24 @@ export class TPUARTConnection extends KNXService<TPUARTOptions> {
 }
 
 class Receiver {
-  private buffer: Buffer = Buffer.alloc(0);
+  private readonly rxBuf: Buffer = Buffer.alloc(264);
+  private len: number = 0;
   private lastRead: number = 0;
   private extFrame: boolean = false;
 
   constructor(private connection: TPUARTConnection) {}
 
   handleData(data: Buffer) {
-    for (const byte of data) {
-      this.processByte(byte);
+    const now = Date.now();
+    for (let i = 0; i < data.length; i++) {
+      this.processByte(data[i], now);
     }
   }
 
-  private processByte(byte: number) {
+  private processByte(byte: number, now: number) {
     // BUG FIX: Only handle control bytes if we are NOT in the middle of a frame
     // This prevents data bytes (like 0x03) from being interpreted as RESET_IND
-    if (this.buffer.length === 0) {
+    if (this.len === 0) {
       if (this.isControlByte(byte)) {
         this.connection._handleControlByte(byte);
         return;
@@ -647,21 +692,25 @@ class Receiver {
       if (byte === 0xcb || (byte & 0x17) === 0x13) return;
     }
 
-    const now = Date.now();
     // Inter-byte timeout (1000ms) to reset buffer if sync is lost (matches knxd T_wait_more)
-    if (this.buffer.length > 0 && now - this.lastRead > 1000) this.buffer = Buffer.alloc(0);
+    if (this.len > 0 && now - this.lastRead > 1000) this.len = 0;
 
-    if (this.buffer.length === 0) {
+    if (this.len === 0) {
       if (this.isFrameStart(byte)) {
-        this.buffer = Buffer.from([byte]);
+        this.rxBuf[0] = byte;
+        this.len = 1;
         this.lastRead = now;
       }
     } else {
-      this.buffer = Buffer.concat([this.buffer, Buffer.from([byte])]);
+      if (this.len >= 264) {
+        this.len = 0;
+        return;
+      }
+      this.rxBuf[this.len++] = byte;
       this.lastRead = now;
       // Byte index 5 (length 6) completes [Ctrl1, SA(2), DA(2), DRL] (Standard) or [Ctrl1, Ctrl2, SA(2), DA(2)] (Extended)
-      if (this.buffer.length === 6) {
-        this.connection._handleAddressPhaseAck(this.buffer, this.extFrame);
+      if (this.len === 6) {
+        this.connection._handleAddressPhaseAck(this.rxBuf.subarray(0, 6), this.extFrame);
       }
       this.checkCompleteFrame();
     }
@@ -692,25 +741,27 @@ class Receiver {
 
   private checkCompleteFrame() {
     const minLength = this.extFrame ? 7 : 6;
-    if (this.buffer.length >= minLength) {
-      const payloadLen = this.extFrame ? this.buffer[6] : this.buffer[5] & 0x0f;
+    if (this.len >= minLength) {
+      const payloadLen = this.extFrame ? this.rxBuf[6] : this.rxBuf[5] & 0x0f;
       if (this.extFrame && payloadLen === 0xff) {
         // 0xFF is reserved escape value in TP1 Extended Frame (03_02_02 §2.2.5.4)
-        this.buffer = Buffer.alloc(0);
+        this.len = 0;
         return;
       }
       const totalLen = payloadLen + (this.extFrame ? 9 : 8);
-      if (this.buffer.length >= totalLen) {
-        const frame = this.buffer.subarray(0, totalLen);
-        if (this.validateChecksum(frame)) this.connection.emit("raw_frame", frame);
-        this.buffer = Buffer.alloc(0);
+      if (this.len >= totalLen) {
+        if (this.validateChecksum(totalLen)) {
+          this.connection.emit("raw_frame", Buffer.from(this.rxBuf.subarray(0, totalLen)));
+        }
+        this.len = 0;
       }
     }
   }
 
-  private validateChecksum(frame: Buffer): boolean {
+  private validateChecksum(totalLen: number): boolean {
     let checksum = 0;
-    for (let i = 0; i < frame.length - 1; i++) checksum ^= frame[i];
-    return frame[frame.length - 1] === (checksum ^ 0xff);
+    const end = totalLen - 1;
+    for (let i = 0; i < end; i++) checksum ^= this.rxBuf[i];
+    return this.rxBuf[end] === (checksum ^ 0xff);
   }
 }

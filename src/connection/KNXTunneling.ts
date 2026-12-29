@@ -78,14 +78,17 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
     reject: (e: Error) => void;
     responseType?: KNXnetIPServiceType;
   }[] = [];
+  private msgQueueHead: number = 0;
   private isSending: boolean = false;
   private pendingAck: {
     seq: number;
     timer: NodeJS.Timeout;
     retryCount: number;
     currentMsg: any;
+    wirePacket: Buffer;
   } | null = null;
   private activeRequest: any | null = null;
+  private localUdpPort: number = 0;
 
   private readonly MAX_QUEUE_SIZE: number;
 
@@ -250,6 +253,7 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
 
       (this.socket as dgram.Socket).bind(this.options.localPort, this.options.localIp, () => {
         try {
+          this.localUdpPort = (this.socket as dgram.Socket).address().port;
           this.sendConnectRequest();
         } catch (e) {
           clearTimeout(timeout);
@@ -300,7 +304,7 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
     if (this._transport === "TCP") {
       return HPAI.NULL_TCP_HPAI;
     }
-    const localPort = (this.socket as dgram.Socket).address().port;
+    const localPort = this.localUdpPort || (this.socket as dgram.Socket).address().port;
     const useRouteBack = this.options.useRouteBack;
     return new HPAI(
       HostProtocolCode.IPV4_UDP,
@@ -469,6 +473,7 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
       this.disconnectTimeout = null;
     }
     this.channelId = 0;
+    this.localUdpPort = 0;
 
     if (this.socket) {
       const sock = this.socket;
@@ -579,31 +584,33 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
   async send(cemi: CEMIInstance | Buffer): Promise<void> {
     if (!this.isConnected) throw new Error("Not connected");
 
-    if (this.msgQueue.length >= this.MAX_QUEUE_SIZE) {
+    if (this.msgQueue.length - this.msgQueueHead >= this.MAX_QUEUE_SIZE) {
       throw new Error("Outgoing queue full");
     }
 
-    let cemiObj: CEMIInstance | undefined = undefined;
-    if (Buffer.isBuffer(cemi)) {
-      try {
-        cemiObj = CEMI.fromBuffer(cemi);
-      } catch {
-        /* empty */
+    if (!this.isCacheDelegated || !this.isEventsDelegated) {
+      let cemiObj: CEMIInstance | undefined = undefined;
+      if (Buffer.isBuffer(cemi)) {
+        try {
+          cemiObj = CEMI.fromBuffer(cemi);
+        } catch {
+          /* empty */
+        }
+      } else {
+        cemiObj = cemi;
       }
-    } else {
-      cemiObj = cemi;
-    }
 
-    if (!this.isCacheDelegated && cemiObj) {
-      try {
-        GroupAddressCache.getInstance().processCEMI(cemiObj);
-      } catch {
-        /* empty */
+      if (!this.isCacheDelegated && cemiObj) {
+        try {
+          GroupAddressCache.getInstance().processCEMI(cemiObj);
+        } catch {
+          /* empty */
+        }
       }
-    }
-    if (cemiObj && "destinationAddress" in cemiObj) {
-      if (!this.isEventsDelegated && cemiObj.destinationAddress) {
-        this.emit(cemiObj.destinationAddress, cemiObj);
+      if (cemiObj && "destinationAddress" in cemiObj) {
+        if (!this.isEventsDelegated && cemiObj.destinationAddress) {
+          this.emit(cemiObj.destinationAddress, cemiObj);
+        }
       }
     }
 
@@ -622,18 +629,27 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
   }
 
   private processQueue() {
-    if (this.isSending || this.msgQueue.length === 0) return;
+    if (this.isSending || this.msgQueueHead >= this.msgQueue.length) return;
 
     this.isSending = true;
-    const msg = this.msgQueue.shift()!;
+    const msg = this.msgQueue[this.msgQueueHead++];
+    if (this.msgQueueHead > 32 && this.msgQueueHead * 2 >= this.msgQueue.length) {
+      this.msgQueue = this.msgQueue.slice(this.msgQueueHead);
+      this.msgQueueHead = 0;
+    }
     this.activeRequest = msg;
 
-    const header = new KNXnetIPHeader(msg.serviceType, 0);
     // On TCP, sequence number is not evaluated by the receiver and may be set to 0 (03_08_04 §2.6.2)
     const seqByte = this._transport === "TCP" && !msg.responseType ? 0x00 : this.sequenceNumber;
-    const connHeader = Buffer.from([0x04, this.channelId, seqByte, 0x00]);
-    header.totalLength = 6 + connHeader.length + msg.packet.length;
-    const packet = Buffer.concat([header.toBuffer(), connHeader, msg.packet]);
+    const payload = msg.packet;
+    const totalLen = 10 + payload.length;
+    const packet = Buffer.alloc(totalLen);
+    KNXnetIPHeader.writeTo(packet, 0, msg.serviceType, totalLen);
+    packet[6] = 0x04;
+    packet[7] = this.channelId;
+    packet[8] = seqByte;
+    packet[9] = 0x00;
+    payload.copy(packet, 10);
 
     // Over TCP, no TUNNELLING_ACK is sent or expected (03_08_04 §2.6.2)
     if (this._transport === "TCP") {
@@ -658,6 +674,7 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
           }, 3000),
           retryCount: 1,
           currentMsg: msg,
+          wirePacket: packet,
         };
       }
       return;
@@ -668,6 +685,7 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
       timer: setTimeout(() => this.handleAckTimeout(), 1000),
       retryCount: 0,
       currentMsg: msg,
+      wirePacket: packet,
     };
 
     this.sendRaw(packet);
@@ -679,15 +697,8 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
     if (this.pendingAck.retryCount < 1) {
       // 1 retry (Spec 2.6.1)
       this.pendingAck.retryCount++;
-      const msg = this.pendingAck.currentMsg;
-
-      const header = new KNXnetIPHeader(msg.serviceType, 0);
-      const connHeader = Buffer.from([0x04, this.channelId, this.pendingAck.seq, 0x00]);
-      header.totalLength = 6 + connHeader.length + msg.packet.length;
-      const packet = Buffer.concat([header.toBuffer(), connHeader, msg.packet]);
-
       this.logger.warn(`ACK timeout for seq ${this.pendingAck.seq}, retrying (1/1)...`);
-      this.sendRaw(packet);
+      this.sendRaw(this.pendingAck.wirePacket);
       this.pendingAck.timer = setTimeout(() => this.handleAckTimeout(), 1000);
     } else {
       // Fail (Spec 2.6.1: terminate connection)
@@ -708,12 +719,17 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
     value?: Buffer,
   ): Promise<Buffer> {
     if (!this.isConnected) throw new Error("Not connected");
-    if (this.msgQueue.length >= this.MAX_QUEUE_SIZE) {
+    if (this.msgQueue.length - this.msgQueueHead >= this.MAX_QUEUE_SIZE) {
       throw new Error("Outgoing queue full");
     }
 
-    const header = Buffer.from([featureId & 0xff, 0x00]);
-    const body = value && value.length > 0 ? Buffer.concat([header, value]) : header;
+    const valLen = value ? value.length : 0;
+    const body = Buffer.alloc(2 + valLen);
+    body[0] = featureId & 0xff;
+    body[1] = 0x00;
+    if (valLen > 0) {
+      value!.copy(body, 2);
+    }
 
     return new Promise((resolve, reject) => {
       this.msgQueue.push({
@@ -745,10 +761,11 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
   private handleMessage(msg: Buffer) {
     this.emit("raw_message", msg);
     try {
-      const header = KNXnetIPHeader.fromBuffer(msg);
+      const packed = KNXnetIPHeader.validateAndRead(msg, 0);
+      const serviceType = (packed >>> 16) as KNXnetIPServiceType;
 
       if (this.secureSession) {
-        if (header.serviceType === KNXnetIPServiceType.SESSION_RESPONSE) {
+        if (serviceType === KNXnetIPServiceType.SESSION_RESPONSE) {
           try {
             const wrappedAuth = this.secureSession.handleSessionResponse(msg);
             this.sendRawPlain(wrappedAuth);
@@ -759,7 +776,7 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
           return;
         }
 
-        if (header.serviceType === KNXnetIPServiceType.SECURE_WRAPPER) {
+        if (serviceType === KNXnetIPServiceType.SECURE_WRAPPER) {
           let innerFrame: Buffer;
           try {
             innerFrame = this.secureSession.unwrap(msg);
@@ -769,8 +786,9 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
             return;
           }
 
-          const innerHeader = KNXnetIPHeader.fromBuffer(innerFrame);
-          if (innerHeader.serviceType === KNXnetIPServiceType.SESSION_STATUS) {
+          // SecureWrapper.unwrap already validated the inner KNXnet/IP header
+          const innerServiceType = innerFrame.readUInt16BE(2) as KNXnetIPServiceType;
+          if (innerServiceType === KNXnetIPServiceType.SESSION_STATUS) {
             const status = this.secureSession.handleSessionStatus(innerFrame);
             if (status === SecureSessionStatus.STATUS_AUTHENTICATION_SUCCESS) {
               this.emit("secure_session_established", { sessionId: this.secureSession.sessionId });
@@ -788,31 +806,31 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
 
           if (!this.secureSession.isAuthenticated) {
             this.logger.warn(
-              `Discarding inner frame 0x${innerHeader.serviceType.toString(16)} before session authentication completed`,
+              `Discarding inner frame 0x${innerServiceType.toString(16)} before session authentication completed`,
             );
             return;
           }
 
-          this.processKnxNetIpFrame(innerFrame);
+          this.processKnxNetIpFrame(innerFrame, innerServiceType);
           return;
         }
 
         // Plaintext frames received while a SecureSession is configured are ignored (03_08_09 §2.4.1)
-        this.logger.warn(`Ignoring plaintext KNXnet/IP frame 0x${header.serviceType.toString(16)} in secure mode`);
+        this.logger.warn(`Ignoring plaintext KNXnet/IP frame 0x${serviceType.toString(16)} in secure mode`);
         return;
       }
 
-      this.processKnxNetIpFrame(msg);
+      this.processKnxNetIpFrame(msg, serviceType);
     } catch (e) {
       this.emit("error", e);
     }
   }
 
-  private processKnxNetIpFrame(msg: Buffer) {
-    const header = KNXnetIPHeader.fromBuffer(msg);
+  private processKnxNetIpFrame(msg: Buffer, serviceType?: KNXnetIPServiceType) {
+    const svcType = serviceType ?? ((KNXnetIPHeader.validateAndRead(msg, 0) >>> 16) as KNXnetIPServiceType);
     const body = msg.subarray(6);
 
-    switch (header.serviceType) {
+    switch (svcType) {
       case KNXnetIPServiceType.CONNECT_RESPONSE: {
         const status = body[1];
         if (status === KNXnetIPErrorCodes.E_NO_ERROR) {
@@ -1023,10 +1041,13 @@ export class KNXTunneling extends KNXService<KNXTunnelingOptions> {
   }
 
   private sendAck(type: KNXnetIPServiceType, seq: number, status: number) {
-    const header = new KNXnetIPHeader(type, 0);
-    const body = Buffer.from([0x04, this.channelId, seq, status]);
-    header.totalLength = 6 + body.length;
-    this.sendRaw(Buffer.concat([header.toBuffer(), body]));
+    const packet = Buffer.alloc(10);
+    KNXnetIPHeader.writeTo(packet, 0, type, 10);
+    packet[6] = 0x04;
+    packet[7] = this.channelId;
+    packet[8] = seq;
+    packet[9] = status;
+    this.sendRaw(packet);
   }
 
   private sendRaw(buffer: Buffer) {

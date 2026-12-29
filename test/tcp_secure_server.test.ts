@@ -252,6 +252,7 @@ describe("KNXnetIPServer TCP + KNX IP Secure Unicast Server", () => {
       clientAddrs: "15.15.10:4",
       friendlyName: "TestSecureTcpServer",
       logOptions: { enabled: false },
+      tcp: true,
       secure: {
         deviceAuthenticationPassword: "server-dev-auth",
         users: {
@@ -1108,6 +1109,7 @@ describe("KNXnetIPServer TCP + KNX IP Secure Unicast Server", () => {
 
     const udpClient = new KNXTunneling({
       ip: "127.0.0.1",
+      localIp: "127.0.0.1",
       port: server.udpListeningPort,
       transport: "UDP",
       knxLayer: KNXLayer.LINK_LAYER,

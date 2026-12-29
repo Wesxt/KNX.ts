@@ -22,6 +22,7 @@ import {
   decryptSASyncReqPdu,
   decryptSASyncResPdu,
   MAX_SEQ_NR_48,
+  type ParsedSecureAsduHeader,
   parseSecureAsduHeader,
   SecureAlService,
   SecurityAlgorithmId,
@@ -172,6 +173,15 @@ export interface KNXDataSecureOptions {
    * reports a smaller `SeqNrremote` than stored locally (e.g. after device master reset), updates local state instead of failing.
    */
   allowSyncRollback?: boolean;
+  /**
+   * Debounce delay in milliseconds for non-blocking async sequence persistence on frame hot paths.
+   * Defaults to `200` ms.
+   */
+  persistDebounceMs?: number;
+  /**
+   * Optional KNX `03_03_07` §5.3.1 sequence number block size for deferred persistence optimization.
+   */
+  sequenceBlockSize?: number;
 }
 
 export interface WrapCemiOptions {
@@ -283,6 +293,28 @@ function isLDataCemi(cemi: CEMIInstance): cemi is LDataCemi {
   );
 }
 
+const MAX_GA_CACHE_SIZE = 4096;
+const DIRTY_INSTANCES = new Set<WeakRef<KnxDataSecure>>();
+let exitHookRegistered = false;
+
+function ensureExitFlushHook(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once("exit", () => {
+    for (const ref of DIRTY_INSTANCES) {
+      const inst = ref.deref();
+      if (inst) {
+        try {
+          inst.flushSync();
+        } catch {
+          // Best-effort flush on process exit
+        }
+      }
+    }
+    DIRTY_INSTANCES.clear();
+  });
+}
+
 /**
  * Checks whether a CEMI frame carries a KNX Data Secure APDU (`APCI = 0x03F1`).
  */
@@ -303,6 +335,7 @@ export class KnxDataSecure extends EventEmitter {
 
   private readonly groupKeys: Map<number, Buffer> = new Map();
   private readonly groupModes: Map<number, DataSecureMode> = new Map();
+  private readonly gaIntCache: Map<string, number> = new Map();
   private readonly deviceToolKeys: Map<string, Buffer> = new Map();
   private readonly deviceFdsKeys: Map<string, Buffer> = new Map();
   private readonly deviceSerialNumbers: Map<string, Buffer> = new Map();
@@ -328,6 +361,16 @@ export class KnxDataSecure extends EventEmitter {
 
   private lastSyncResponseTimestampMs: number = 0;
   private readonly pendingSyncWaiters: Set<PendingSyncWaiter> = new Set();
+
+  private readonly resolvedSeqFile: string | null = null;
+  private dirEnsured: boolean = false;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistDirty: boolean = false;
+  private persistGeneration: number = 0;
+  private persistInFlight: Promise<void> | null = null;
+  private persistedBlockEnd: bigint = 0n;
+  private closed: boolean = false;
+  private dirtyRef: WeakRef<KnxDataSecure> | null = null;
 
   public readonly keyring: KnxKeyring | null = null;
 
@@ -428,6 +471,7 @@ export class KnxDataSecure extends EventEmitter {
 
     // 3. Restore persisted sequence numbers if file exists (takes highest value per partner / sending)
     if (options.sequenceNumberFile) {
+      this.resolvedSeqFile = path.resolve(options.sequenceNumberFile);
       this.loadPersistedState(options.sequenceNumberFile);
     }
   }
@@ -504,6 +548,7 @@ export class KnxDataSecure extends EventEmitter {
       throw new RangeError(`Sequence Number Sending must be between 1 and ${MAX_SEQ_NR_48}`);
     }
     this._sequenceNumberSending = val;
+    this.persistedBlockEnd = val;
     this.persistStateIfConfigured();
   }
 
@@ -520,6 +565,27 @@ export class KnxDataSecure extends EventEmitter {
     const current = this._sequenceNumberSending;
     this._sequenceNumberSending = current + 1n;
     this.persistStateIfConfigured();
+    return current;
+  }
+
+  private consumeSequenceNumberSendingDeferred(): bigint {
+    if (this._sequenceNumberSending >= MAX_SEQ_NR_48) {
+      throw new Error(
+        "KNX Data Secure Sequence Number Sending reached maximum 0xFFFFFFFFFFFF and cannot wrap (03_03_07 §5.3.1)",
+      );
+    }
+    const current = this._sequenceNumberSending;
+    this._sequenceNumberSending = current + 1n;
+    const blockSize = this.options.sequenceBlockSize;
+    if (blockSize && blockSize > 1) {
+      if (this._sequenceNumberSending > this.persistedBlockEnd) {
+        const nextEnd = this._sequenceNumberSending + BigInt(blockSize - 1);
+        this.persistedBlockEnd = nextEnd > MAX_SEQ_NR_48 ? MAX_SEQ_NR_48 : nextEnd;
+        this.schedulePersist();
+      }
+    } else {
+      this.schedulePersist();
+    }
     return current;
   }
 
@@ -549,8 +615,32 @@ export class KnxDataSecure extends EventEmitter {
     this.persistStateIfConfigured();
   }
 
+  private resolveGroupAddressInt(groupAddress: string | number): number | undefined {
+    if (typeof groupAddress === "number") {
+      return groupAddress & 0xffff;
+    }
+    const cached = this.gaIntCache.get(groupAddress);
+    if (cached !== undefined) return cached;
+    try {
+      const { intValue } = normalizeKeyringGroupAddress(groupAddress);
+      if (this.gaIntCache.size >= MAX_GA_CACHE_SIZE) {
+        this.gaIntCache.clear();
+      }
+      this.gaIntCache.set(groupAddress, intValue);
+      return intValue;
+    } catch {
+      return undefined;
+    }
+  }
+
   public setGroupKey(groupAddress: string | number, key: Buffer | string, mode?: DataSecureMode): void {
     const { intValue } = normalizeKeyringGroupAddress(groupAddress);
+    if (typeof groupAddress === "string") {
+      if (this.gaIntCache.size >= MAX_GA_CACHE_SIZE) {
+        this.gaIntCache.clear();
+      }
+      this.gaIntCache.set(groupAddress, intValue);
+    }
     this.groupKeys.set(intValue, parseKey16(key, `groupKey(${groupAddress})`));
     if (mode) {
       this.groupModes.set(intValue, mode);
@@ -564,16 +654,13 @@ export class KnxDataSecure extends EventEmitter {
   }
 
   public getGroupKey(groupAddress: string | number): Buffer | undefined {
-    try {
-      const { intValue } = normalizeKeyringGroupAddress(groupAddress);
-      return this.groupKeys.get(intValue);
-    } catch {
-      return undefined;
-    }
+    const intValue = this.resolveGroupAddressInt(groupAddress);
+    return intValue !== undefined ? this.groupKeys.get(intValue) : undefined;
   }
 
   public hasGroupKey(groupAddress: string | number): boolean {
-    return this.getGroupKey(groupAddress) !== undefined;
+    const intValue = this.resolveGroupAddressInt(groupAddress);
+    return intValue !== undefined && this.groupKeys.has(intValue);
   }
 
   public getConfiguredGroupAddresses(): string[] {
@@ -709,16 +796,21 @@ export class KnxDataSecure extends EventEmitter {
 
   public setGroupSecurityMode(groupAddress: string | number, mode: DataSecureMode): void {
     const { intValue } = normalizeKeyringGroupAddress(groupAddress);
+    if (typeof groupAddress === "string") {
+      if (this.gaIntCache.size >= MAX_GA_CACHE_SIZE) {
+        this.gaIntCache.clear();
+      }
+      this.gaIntCache.set(groupAddress, intValue);
+    }
     this.groupModes.set(intValue, mode);
   }
 
   public getGroupSecurityMode(groupAddress: string | number): DataSecureMode {
-    try {
-      const { intValue } = normalizeKeyringGroupAddress(groupAddress);
-      return this.groupModes.get(intValue) ?? this.options.groupSecurityMode ?? "auth_conf";
-    } catch {
+    const intValue = this.resolveGroupAddressInt(groupAddress);
+    if (intValue === undefined) {
       return this.options.groupSecurityMode ?? "auth_conf";
     }
+    return this.groupModes.get(intValue) ?? this.options.groupSecurityMode ?? "auth_conf";
   }
 
   public setDeviceToolKey(individualAddress: string, key: Buffer | string): void {
@@ -818,22 +910,75 @@ export class KnxDataSecure extends EventEmitter {
     }
   }
 
+  private serializeStateCompact(sequenceOverride?: bigint): string {
+    const effectiveSending =
+      this.persistedBlockEnd > this._sequenceNumberSending ? this.persistedBlockEnd : this._sequenceNumberSending;
+    const seqSending =
+      sequenceOverride !== undefined && sequenceOverride > effectiveSending ? sequenceOverride : effectiveSending;
+    const lastValid: Record<string, string> = {};
+    for (const [ia, seq] of this.lastValidSeqByIA.entries()) {
+      lastValid[ia] = seq.toString();
+    }
+    return JSON.stringify({
+      version: 1,
+      sequenceNumberSending: seqSending.toString(),
+      toolAccessLastValidSeq: this._toolAccessLastValidSeq.toString(),
+      lastValidSeqByIA: lastValid,
+    } satisfies DataSecurePersistedState);
+  }
+
+  private writeStateAtomicSync(target: string, payload: string): void {
+    const tmpPath = `${target}.${process.pid}.sync.tmp`;
+    fs.writeFileSync(tmpPath, payload, "utf8");
+    fs.renameSync(tmpPath, target);
+  }
+
   public saveState(filePath?: string): void {
     const target = filePath ?? this.options.sequenceNumberFile;
     if (!target) return;
-    const dir = path.dirname(target);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+
+    const isDefaultTarget = this.resolvedSeqFile !== null && path.resolve(target) === this.resolvedSeqFile;
+    if (isDefaultTarget) {
+      if (this.persistTimer !== null) {
+        clearTimeout(this.persistTimer);
+        this.persistTimer = null;
+      }
+      this.persistDirty = false;
+      this.persistGeneration++;
+      if (this.dirtyRef && this.persistInFlight === null) {
+        DIRTY_INSTANCES.delete(this.dirtyRef);
+      }
     }
-    fs.writeFileSync(target, JSON.stringify(this.exportState(), null, 2), "utf8");
+
+    if (!isDefaultTarget || !this.dirEnsured) {
+      const dir = path.dirname(target);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      if (isDefaultTarget) this.dirEnsured = true;
+    }
+
+    this.writeStateAtomicSync(target, this.serializeStateCompact());
   }
 
   private loadPersistedState(filePath: string): void {
     try {
+      const resolved = path.resolve(filePath);
+      for (const ref of DIRTY_INSTANCES) {
+        const inst = ref.deref();
+        if (!inst) {
+          DIRTY_INSTANCES.delete(ref);
+          continue;
+        }
+        if (inst !== this && inst.resolvedSeqFile === resolved) {
+          inst.flushSync();
+        }
+      }
       if (!fs.existsSync(filePath)) return;
       const raw = fs.readFileSync(filePath, "utf8");
       const parsed = JSON.parse(raw) as DataSecurePersistedState;
       this.importState(parsed);
+      this.persistedBlockEnd = this._sequenceNumberSending;
     } catch {
       // Do not crash on unreadable/corrupt persistence file
     }
@@ -845,6 +990,116 @@ export class KnxDataSecure extends EventEmitter {
       this.saveState(this.options.sequenceNumberFile);
     } catch {
       // Best-effort persistence
+    }
+  }
+
+  private schedulePersist(): void {
+    if (!this.resolvedSeqFile || this.closed) return;
+    this.persistDirty = true;
+    if (!this.dirtyRef) {
+      this.dirtyRef = new WeakRef(this);
+    }
+    DIRTY_INSTANCES.add(this.dirtyRef);
+    ensureExitFlushHook();
+
+    if (this.persistTimer === null) {
+      const debounceMs = this.options.persistDebounceMs ?? 200;
+      this.persistTimer = setTimeout(() => {
+        this.persistTimer = null;
+        void this.flushAsync();
+      }, debounceMs);
+      this.persistTimer.unref?.();
+    }
+  }
+
+  private async flushAsync(): Promise<void> {
+    if (!this.persistDirty || !this.resolvedSeqFile || this.closed || this.persistInFlight !== null) {
+      return;
+    }
+
+    const target = this.resolvedSeqFile;
+    const gen = ++this.persistGeneration;
+    const blockSeq =
+      this.options.sequenceBlockSize && this.options.sequenceBlockSize > 1 ? this.persistedBlockEnd : undefined;
+    const payload = this.serializeStateCompact(blockSeq);
+    this.persistDirty = false;
+
+    let run: Promise<void> | undefined;
+    run = (async () => {
+      let renamed = false;
+      try {
+        if (!this.dirEnsured) {
+          await fs.promises.mkdir(path.dirname(target), { recursive: true });
+          this.dirEnsured = true;
+        }
+        if (gen !== this.persistGeneration || this.closed) return;
+        const tmpPath = `${target}.${process.pid}.${gen}.tmp`;
+        await fs.promises.writeFile(tmpPath, payload, "utf8");
+        if (gen !== this.persistGeneration || this.closed) {
+          await fs.promises.unlink(tmpPath).catch(() => {});
+          return;
+        }
+        await fs.promises.rename(tmpPath, target);
+        renamed = true;
+      } catch {
+        // Best-effort persistence
+      } finally {
+        if (this.persistInFlight === run) {
+          this.persistInFlight = null;
+        }
+        if (renamed && gen !== this.persistGeneration) {
+          try {
+            if (!this.dirEnsured) {
+              fs.mkdirSync(path.dirname(target), { recursive: true });
+              this.dirEnsured = true;
+            }
+            this.writeStateAtomicSync(target, this.serializeStateCompact());
+            this.persistDirty = false;
+          } catch {
+            if (!this.closed) {
+              this.persistDirty = true;
+            }
+          }
+        }
+        if (!this.persistDirty && this.dirtyRef) {
+          DIRTY_INSTANCES.delete(this.dirtyRef);
+        }
+        if (this.persistDirty && !this.closed && this.persistTimer === null) {
+          this.schedulePersist();
+        }
+      }
+    })();
+
+    this.persistInFlight = run;
+    await run;
+  }
+
+  /**
+   * Cancels any pending debounced async persistence timer and synchronously flushes dirty state to disk.
+   */
+  public flushSync(): void {
+    if (this.persistTimer !== null) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.persistGeneration++;
+    if ((this.persistDirty || this.persistInFlight !== null) && this.resolvedSeqFile) {
+      this.persistDirty = false;
+      if (this.dirtyRef && this.persistInFlight === null) {
+        DIRTY_INSTANCES.delete(this.dirtyRef);
+      }
+      this.persistStateIfConfigured();
+    }
+  }
+
+  /**
+   * Flushes any dirty persisted sequence state synchronously and cleans up timers/registrations.
+   */
+  public close(): void {
+    this.flushSync();
+    this.closed = true;
+    if (this.dirtyRef) {
+      DIRTY_INSTANCES.delete(this.dirtyRef);
     }
   }
 
@@ -923,17 +1178,18 @@ export class KnxDataSecure extends EventEmitter {
       );
     }
 
-    const plainTpduBuf = cemi.TPDU.toBuffer();
-    if (plainTpduBuf.length < 2) {
-      throw new Error(`Cannot secure TPDU shorter than 2 bytes (len=${plainTpduBuf.length})`);
+    const plainTpduLen = cemi.TPDU.length;
+    if (plainTpduLen < 2) {
+      throw new Error(`Cannot secure TPDU shorter than 2 bytes (len=${plainTpduLen})`);
     }
-    const tpciByte = plainTpduBuf[0];
-    const plainApdu = Buffer.from(plainTpduBuf);
+    const plainApdu = Buffer.alloc(plainTpduLen);
+    cemi.TPDU.writeTo(plainApdu, 0);
+    const tpciByte = plainApdu[0];
     plainApdu[0] &= 0x03; // 000000b | APCI(high 2 bits)
 
     // Resulting Secure APDU length (excluding TPCI byte) = 1 (APCISec low) + 1 (SCF) + 6 (SeqNr) + plainApdu.length + 4 (MAC)
     const resultingApduLength = 1 + 1 + 6 + plainApdu.length + 4;
-    const cf1 = new ControlField(cemi.controlField1.buffer[0]);
+    const cf1 = new ControlField(cemi.controlField1.value);
     const cf2 = new ExtendedControlField(cemi.controlField2.toNumber());
 
     const forceExt = options.forceExtendedFrame ?? this.options.forceExtendedFrame ?? false;
@@ -947,7 +1203,7 @@ export class KnxDataSecure extends EventEmitter {
         ? typeof options.sequenceNumber === "bigint"
           ? options.sequenceNumber
           : BigInt(Math.trunc(options.sequenceNumber))
-        : this.consumeSequenceNumberSending();
+        : this.consumeSequenceNumberSendingDeferred();
 
     const built = buildSADataPdu({
       key,
@@ -963,11 +1219,12 @@ export class KnxDataSecure extends EventEmitter {
       eff: cf2.eff,
       tpciByte,
       localTl: options.localTl,
+      buildTpduBuffer: false,
     });
 
     const secureTpci = new TPCI((tpciByte & 0xfc) as TPCIType);
     const secureApdu = new APDU(
-      new TPCI((tpciByte & 0xfc) as TPCIType),
+      secureTpci,
       new APCI(APCIEnum.A_DataSecure_Protocol_Data_Unit),
       built.secureAsdu,
       false,
@@ -1012,18 +1269,96 @@ export class KnxDataSecure extends EventEmitter {
   public prepareOutgoingCemi(data: Buffer | CEMIInstance, defaultSourceAddress?: string): Buffer | CEMIInstance {
     if (!this.options.autoEncryptOutgoingGroup) return data;
 
-    let cemi: CEMIInstance;
-    const wasBuffer = Buffer.isBuffer(data);
-    if (wasBuffer) {
+    if (Buffer.isBuffer(data)) {
+      if (data.length < 10 || data[0] !== MESSAGE_CODE_FIELD["L_Data.req"].CEMI.value) return data;
+      const addInfoLen = data[1];
+      const base = 2 + addInfoLen;
+      if (data.length < base + 8) return data;
+
+      const cf2 = data[base + 1];
+      if ((cf2 & 0x80) === 0) return data; // Not Group address
+      const dstU16 = data.readUInt16BE(base + 4);
+      if (dstU16 === 0) return data; // Broadcast "0/0/0"
+
+      const npduLen = data[base + 6];
+      const tpduEnd = base + 7 + npduLen + 1;
+      if (data.length < tpduEnd) return data;
+
+      const tpciByte = data[base + 7];
+      if ((tpciByte & 0x80) !== 0) return data; // dataControlFlag
+      if (npduLen >= 1 && (((tpciByte & 0x03) << 8) | data[base + 8]) === APCI_DATA_SECURE) return data;
+
+      const key = this.groupKeys.get(dstU16);
+      if (!key) return data;
+
+      if (npduLen >= 1) {
+        const srcU16 = data.readUInt16BE(base + 2);
+        const sourceAddr = srcU16 !== 0 ? srcU16 : (this._sourceAddress ?? defaultSourceAddress ?? "0.0.0");
+        if (sourceAddr === "0.0.0") {
+          throw new Error(
+            "KNX Data Secure requires a non-zero Source Individual Address (SA is authenticated in B0/Ctr0; set sourceAddress or service.individualAddress)",
+          );
+        }
+        const plainApdu = Buffer.from(data.subarray(base + 7, tpduEnd));
+        plainApdu[0] &= 0x03;
+
+        const resultingApduLength = 1 + 1 + 6 + plainApdu.length + 4;
+        let cf1 = data[base];
+        if (resultingApduLength > 15 || this.options.forceExtendedFrame) {
+          cf1 &= 0x7f; // Extended Frame (FT = 0)
+        }
+        const isExtendedFrame = (cf1 & 0x80) === 0;
+        const eff = cf2 & 0x0f;
+        const confidentiality =
+          (this.groupModes.get(dstU16) ?? this.options.groupSecurityMode ?? "auth_conf") === "auth_conf";
+        const seqNr = this.consumeSequenceNumberSendingDeferred();
+
+        const built = buildSADataPdu({
+          key,
+          seqNr,
+          plainApdu,
+          confidentiality,
+          toolAccess: false,
+          systemBroadcast: false,
+          sourceAddress: sourceAddr,
+          destinationAddress: dstU16,
+          addressType: AddressType.GROUP,
+          isExtendedFrame,
+          eff,
+          tpciByte,
+          buildTpduBuffer: false,
+        });
+
+        const secureApduLen = 1 + built.secureAsdu.length;
+        const out = Buffer.alloc(base + 7 + 2 + built.secureAsdu.length);
+        data.copy(out, 0, 0, base);
+        out[base] = cf1;
+        out[base + 1] = cf2;
+        out.writeUInt16BE(typeof sourceAddr === "number" ? sourceAddr : KNXHelper.addressToUint16(sourceAddr), base + 2);
+        out.writeUInt16BE(dstU16, base + 4);
+        out[base + 6] = secureApduLen;
+        out[base + 7] = (tpciByte & 0xfc) | ((APCI_DATA_SECURE >> 8) & 0x03);
+        out[base + 8] = APCI_DATA_SECURE & 0xff;
+        built.secureAsdu.copy(out, base + 9);
+        return out;
+      }
+
+      let cemi: CEMIInstance;
       try {
         cemi = CEMI.fromBuffer(data);
       } catch {
         return data;
       }
-    } else {
-      cemi = data;
+      const wrapped = this.wrapCemi(cemi, {
+        sourceAddress:
+          (cemi as LDataCemi).sourceAddress !== "0.0.0"
+            ? (cemi as LDataCemi).sourceAddress
+            : (this._sourceAddress ?? defaultSourceAddress),
+      });
+      return wrapped.toBuffer();
     }
 
+    const cemi = data;
     if (!isLDataCemi(cemi)) return data;
     if (cemi.messageCode !== MESSAGE_CODE_FIELD["L_Data.req"].CEMI.value) return data;
     if (cemi.TPDU.tpci.dataControlFlag) return data;
@@ -1031,11 +1366,10 @@ export class KnxDataSecure extends EventEmitter {
     if (cemi.controlField2.addressType !== AddressType.GROUP || cemi.destinationAddress === "0/0/0") return data;
     if (!this.hasGroupKey(cemi.destinationAddress)) return data;
 
-    const wrapped = this.wrapCemi(cemi, {
+    return this.wrapCemi(cemi, {
       sourceAddress:
         cemi.sourceAddress !== "0.0.0" ? cemi.sourceAddress : (this._sourceAddress ?? defaultSourceAddress),
     });
-    return wasBuffer ? wrapped.toBuffer() : wrapped;
   }
 
   // ============================================================================
@@ -1046,7 +1380,10 @@ export class KnxDataSecure extends EventEmitter {
    * Unwraps and verifies a single incoming `L_Data.ind` `S-A_Data` CEMI frame.
    * For plain frames or `L_Data.con`, returns `{ handled: false, plainCemi: cemi }`.
    */
-  public unwrapCemi(cemi: CEMIInstance, options: { key?: Buffer; localTl?: boolean } = {}): UnwrapCemiResult {
+  public unwrapCemi(
+    cemi: CEMIInstance,
+    options: { key?: Buffer; localTl?: boolean; parsedHeader?: ParsedSecureAsduHeader } = {},
+  ): UnwrapCemiResult {
     if (!isLDataCemi(cemi)) {
       return { handled: false, plainCemi: cemi };
     }
@@ -1059,7 +1396,7 @@ export class KnxDataSecure extends EventEmitter {
     }
 
     const secureAsdu = cemi.TPDU.apdu.data;
-    const header = parseSecureAsduHeader(secureAsdu);
+    const header = options.parsedHeader ?? parseSecureAsduHeader(secureAsdu);
     if (!header.valid) {
       // 03_03_07 §5.1.3.4.2 step 1: unsupported/reserved SCF ignored without logging in Security Failures Log
       this.emitFailure("invalid_scf", cemi);
@@ -1175,6 +1512,7 @@ export class KnxDataSecure extends EventEmitter {
       const attempt = decryptSADataPdu({
         key,
         secureAsdu,
+        parsedHeader: header,
         sourceAddress: src,
         destinationAddress: dst,
         addressType: cemi.controlField2.addressType,
@@ -1199,13 +1537,13 @@ export class KnxDataSecure extends EventEmitter {
     if (isMaSToolAccess) {
       if (seqNr > this._toolAccessLastValidSeq) {
         this._toolAccessLastValidSeq = seqNr;
-        this.persistStateIfConfigured();
+        this.schedulePersist();
       }
     } else {
       const prev = this.lastValidSeqByIA.get(src) ?? 0n;
       if (seqNr > prev) {
         this.lastValidSeqByIA.set(src, seqNr);
-        this.persistStateIfConfigured();
+        this.schedulePersist();
       }
     }
 
@@ -1221,12 +1559,12 @@ export class KnxDataSecure extends EventEmitter {
     }
 
     // 5. Reconstruct Plain TPDU & Plain CEMI
-    const plainTpduBytes = Buffer.from(result.plainApdu);
+    const plainTpduBytes = result.plainApdu;
     plainTpduBytes[0] = (tpciByte & 0xfc) | (plainTpduBytes[0] & 0x03);
     const plainTpdu = TPDU.fromBuffer(plainTpduBytes);
 
     const addInfoItems = cemi.additionalInfo.items.length > 0 ? [...cemi.additionalInfo.items] : null;
-    const cf1 = new ControlField(cemi.controlField1.buffer[0]);
+    const cf1 = new ControlField(cemi.controlField1.value);
     const cf2 = new ExtendedControlField(cemi.controlField2.toNumber());
 
     const plainCemi: DataSecureCEMI = new CEMI.DataLinkLayerCEMI["L_Data.ind"](
@@ -1286,11 +1624,11 @@ export class KnxDataSecure extends EventEmitter {
     }
 
     if (header.service === SecureAlService.S_A_SYNC_REQ) {
-      this.handleIncomingSyncReq(cemi, service);
+      this.handleIncomingSyncReq(cemi, service, header);
       return null;
     }
 
-    const unwrapped = this.unwrapCemi(cemi);
+    const unwrapped = this.unwrapCemi(cemi, { parsedHeader: header });
     return unwrapped.plainCemi;
   }
 
@@ -1439,7 +1777,7 @@ export class KnxDataSecure extends EventEmitter {
         if (result.seqNrLocal > this._sequenceNumberSending && result.seqNrLocal <= MAX_SEQ_NR_48) {
           this._sequenceNumberSending = result.seqNrLocal;
         }
-        this.persistStateIfConfigured();
+        this.schedulePersist();
 
         return {
           remoteAddress: remoteIA,
@@ -1674,6 +2012,7 @@ export class KnxDataSecure extends EventEmitter {
   }
 
   private handleIncomingSyncRes(cemi: LDataCemi): void {
+    if (this.pendingSyncWaiters.size === 0) return;
     const isGroupAddr = cemi.controlField2.addressType === AddressType.GROUP;
     // 03_03_07 §5.3.2 Error handling: ignore S-A_Sync on T_Data_Group (non-broadcast group address)
     if (isGroupAddr && cemi.destinationAddress !== "0/0/0") return;
@@ -1681,7 +2020,7 @@ export class KnxDataSecure extends EventEmitter {
     const isExtendedFrame = !cemi.controlField1.frameType;
     const tpciByte = cemi.TPDU.tpci.getValue();
 
-    for (const waiter of Array.from(this.pendingSyncWaiters)) {
+    for (const waiter of this.pendingSyncWaiters) {
       if (waiter.targetAddress && cemi.sourceAddress !== waiter.targetAddress) continue;
       const dec = decryptSASyncResPdu({
         key: waiter.key,
@@ -1718,13 +2057,17 @@ export class KnxDataSecure extends EventEmitter {
    * - Verifies security using `ownToolKey` (when `T=1`) or `p2pKeys.get(src)` (when `T=0`)
    * - Updates stored `LastValidSeqNr` and sends `S-A_Sync_Res-PDU` (without incrementing `sequenceNumberSending`)
    */
-  private handleIncomingSyncReq(cemi: LDataCemi, service?: KNXService): void {
+  private handleIncomingSyncReq(
+    cemi: LDataCemi,
+    service?: KNXService,
+    parsedHeader?: ParsedSecureAsduHeader,
+  ): void {
     const isGroupAddr = cemi.controlField2.addressType === AddressType.GROUP;
     const isBroadcast = isGroupAddr && cemi.destinationAddress === "0/0/0";
     // 03_03_07 §5.3.2: S-A_Sync_Req is forbidden on T_Data_Group (non-broadcast)
     if (isGroupAddr && !isBroadcast) return;
 
-    const header = parseSecureAsduHeader(cemi.TPDU.apdu.data);
+    const header = parsedHeader ?? parseSecureAsduHeader(cemi.TPDU.apdu.data);
     if (!header.valid || header.service !== SecureAlService.S_A_SYNC_REQ) return;
 
     // Step 1: 1-second rate limit (03_03_07 §5.3.2)
@@ -1785,7 +2128,7 @@ export class KnxDataSecure extends EventEmitter {
       } else {
         this.lastValidSeqByIA.set(cemi.sourceAddress, updatedStored);
       }
-      this.persistStateIfConfigured();
+      this.schedulePersist();
     }
 
     const replySeqNrLocal = updatedStored + 1n;
@@ -1793,7 +2136,7 @@ export class KnxDataSecure extends EventEmitter {
     const ownIA = this._sourceAddress ?? service.individualAddress;
     const replyDest = isBroadcast ? "0/0/0" : cemi.sourceAddress;
     const replyAddrType = isBroadcast ? AddressType.GROUP : AddressType.INDIVIDUAL;
-    const replyCf1 = new ControlField((cemi.controlField1.buffer[0] & 0x7f) | 0x20); // Extended Frame (FT=0)
+    const replyCf1 = new ControlField((cemi.controlField1.value & 0x7f) | 0x20); // Extended Frame (FT=0)
     const replyCf2 = new ExtendedControlField(isBroadcast ? 0xe0 : 0x60);
 
     const builtRes = buildSASyncResPdu({
@@ -1813,7 +2156,7 @@ export class KnxDataSecure extends EventEmitter {
 
     const resTpci = new TPCI((tpciByte & 0xfc) as TPCIType);
     const resApdu = new APDU(
-      new TPCI((tpciByte & 0xfc) as TPCIType),
+      resTpci,
       new APCI(APCIEnum.A_DataSecure_Protocol_Data_Unit),
       builtRes.secureAsdu,
       false,

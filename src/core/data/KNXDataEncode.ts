@@ -131,13 +131,41 @@ import { KNXData } from "./KNXData";
 import {
   DPT_ENUMERATION_IDS,
   DPT_ENUMERATIONS,
+  DPT_ENUMERATIONS_MAP,
   DptEnumeration,
-  enumerationTable,
+  enumerationCodes,
+  enumerationExpectedMessage,
+  enumerationReverseMap,
   OWN_METHOD_ENUMERATIONS,
   VALUE_COMMAND,
 } from "./KNXDataEnumerations";
 import { EnumeratedInput } from "../../@types/types/Enumerations";
-import { DPT_LAYOUT_IDS, DPT_LAYOUTS, DptField, DptLayout, LayoutData, STATUS } from "./KNXDataLayouts";
+import {
+  COMPILED_DPT_LAYOUT_MAP,
+  COMPILED_STATUS_LAYOUT,
+  CompiledEncodeField,
+  CompiledLayout,
+  DPT_LAYOUT_IDS,
+  DPT_LAYOUTS,
+  LayoutData,
+} from "./KNXDataLayouts";
+
+const VALUE_ONLY_MAINS: ReadonlySet<number> = new Set([
+  1, 5, 6, 7, 8, 9, 12, 13, 14, 17, 20, 23, 24, 28, 29, 31, 234,
+]);
+const SHORT_MAINS: ReadonlySet<number> = new Set([1, 2, 3, 23, 31]);
+const VALUE_COMMAND_CODES = enumerationCodes(VALUE_COMMAND);
+
+const WITH_OWN_ENCODING = [
+  1, 2, 3007, 3008, 4001, 4002, 5, 5001, 5002, 5003, 5004, 5006, 5010, 6, 6001, 6010, 6020, 7, 7001, 7002, 7003,
+  7004, 7005, 7006, 7007, 7011, 7012, 7013, 7600, 8, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8010, 8011, 8012, 9,
+  10001, 11001, 12, 12001, 12100, 12101, 12102, 121200, 121201, 13, 13001, 13002, 13010, 13011, 13012, 13013, 13014,
+  13015, 13016, 13100, 131200, 131201, 14, 15, 16, 16001, 16002, 17001, 20, 20001, 20002, 20003, 20004, 20005,
+  20006, 20007, 20008, 20011, 20012, 20013, 20014, 20017, 20020, 20021, 20022, 24001, 27001, 28001, 29, 29010,
+  29011, 29012, 231001, 232600, 234001, 234002, 238600, 245600, 250600, 251600, 267001,
+] as const;
+
+const BINARY_ENUM = [0, 1] as const;
 
 export class KnxDataEncoder extends KNXData {
   private constructor() {
@@ -152,10 +180,11 @@ export class KnxDataEncoder extends KNXData {
     return data as T;
   }
 
-  private static validateProperty(
+  private static validatePropertyValue(
     dpt: number | string,
-    obj: any,
     prop: string,
+    hasProp: boolean,
+    val: any,
     type: "number" | "string" | "boolean" | "bigint",
     options?: {
       min?: number | bigint;
@@ -165,17 +194,7 @@ export class KnxDataEncoder extends KNXData {
       custom?: (val: any) => boolean | string;
     },
   ): void {
-    if (typeof obj !== "object" || obj === null) {
-      throw new InvalidParametersForDpt({
-        dpt,
-        property: prop,
-        expected: `object containing property "${prop}"`,
-        received: obj,
-        reason: "The parameter is not an object",
-      });
-    }
-
-    if (!(prop in obj)) {
+    if (!hasProp) {
       let expectedDesc: string = type;
       if (options?.min !== undefined && options?.max !== undefined) {
         expectedDesc = `${type} between ${options.min} and ${options.max}`;
@@ -190,8 +209,6 @@ export class KnxDataEncoder extends KNXData {
         reason: `Missing required property "${prop}"`,
       });
     }
-
-    const val = obj[prop];
 
     if (typeof val !== type) {
       throw new InvalidParametersForDpt({
@@ -269,10 +286,37 @@ export class KnxDataEncoder extends KNXData {
     }
   }
 
+  private static validateProperty(
+    dpt: number | string,
+    obj: any,
+    prop: string,
+    type: "number" | "string" | "boolean" | "bigint",
+    options?: {
+      min?: number | bigint;
+      max?: number | bigint;
+      integer?: boolean;
+      enum?: readonly (number | string)[] | (number | string)[];
+      custom?: (val: any) => boolean | string;
+    },
+  ): void {
+    if (typeof obj !== "object" || obj === null) {
+      throw new InvalidParametersForDpt({
+        dpt,
+        property: prop,
+        expected: `object containing property "${prop}"`,
+        received: obj,
+        reason: "The parameter is not an object",
+      });
+    }
+
+    const hasProp = prop in obj;
+    this.validatePropertyValue(dpt, prop, hasProp, hasProp ? obj[prop] : undefined, type, options);
+  }
+
   private static isValueOnlyDpt(dptNum: number): boolean {
     if (dptNum === 6020) return false;
     const main = this.getMainDpt(dptNum);
-    return main !== null && [1, 5, 6, 7, 8, 9, 12, 13, 14, 17, 20, 23, 24, 28, 29, 31, 234].includes(main);
+    return main !== null && VALUE_ONLY_MAINS.has(main);
   }
 
   private static validateDptData(dptNum: number, rawData: any): any {
@@ -642,7 +686,14 @@ export class KnxDataEncoder extends KNXData {
         this.validateProperty(267001, data, "text", "string", {
           custom: (val: string) => !val.includes("\0") || "Text must not contain NUL characters",
         });
-        this.encodeFields(267001, DPT_LAYOUTS[19001], data.dateTime, Buffer.alloc(8), 0, "dateTime.");
+        this.encodeFieldsCompiled(
+          267001,
+          COMPILED_DPT_LAYOUT_MAP.get(19001)!,
+          data.dateTime,
+          Buffer.alloc(8),
+          0,
+          "dateTime.",
+        );
         return data;
 
       default:
@@ -653,19 +704,29 @@ export class KnxDataEncoder extends KNXData {
   }
 
   private static isAlpha2(this: void, val: string) {
-    return /^[A-Za-z]{2}$/.test(val) || "Code must have exactly two letters";
+    if (val.length !== 2) return "Code must have exactly two letters";
+    const c0 = val.charCodeAt(0);
+    const c1 = val.charCodeAt(1);
+    const ok0 = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122);
+    const ok1 = (c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122);
+    return (ok0 && ok1) || "Code must have exactly two letters";
   }
 
   private static isLatin1(val: string) {
-    return Buffer.from(val, "latin1").toString("latin1") === val;
+    for (let i = 0; i < val.length; i++) {
+      if (val.charCodeAt(i) > 0xff) return false;
+    }
+    return true;
   }
 
   /**
    * Encodes a DPT defined in DPT_ENUMERATIONS or DPT_LAYOUTS
    */
   private static encodeFromTables(dptNum: number, data: any): Buffer {
-    if (this.isKeyOf(DPT_ENUMERATIONS, dptNum)) return this.encodeEnumeration(dptNum, data);
-    if (this.isKeyOf(DPT_LAYOUTS, dptNum)) return this.encodeLayout(dptNum, data as never);
+    const enumValues = DPT_ENUMERATIONS_MAP.get(dptNum);
+    if (enumValues !== undefined) return this.encodeEnumerationFromValues(dptNum, enumValues, data);
+    const compiled = COMPILED_DPT_LAYOUT_MAP.get(dptNum);
+    if (compiled !== undefined) return this.encodeCompiledLayout(dptNum, compiled, data);
     throw new DPTNotFound();
   }
 
@@ -674,8 +735,17 @@ export class KnxDataEncoder extends KNXData {
    */
   private static encodeEnumeration(dpt: keyof typeof DPT_ENUMERATIONS, data: DPTEnumerated): Buffer {
     const value = this.extractValue(this.enumerationCode(dpt, data));
-    this.validateProperty(dpt, { value }, "value", "number", { enum: this.codesOf(DPT_ENUMERATIONS[dpt]) });
-    return Buffer.from([value]);
+    return this.encodeEnumerationValidated(dpt, DPT_ENUMERATIONS[dpt], value);
+  }
+
+  private static encodeEnumerationFromValues(dpt: number, values: DptEnumeration, data: DPTEnumerated): Buffer {
+    const value = this.extractValue(this.enumerationCode(dpt, data));
+    return this.encodeEnumerationValidated(dpt, values, value);
+  }
+
+  private static encodeEnumerationValidated(dpt: number, values: DptEnumeration, value: unknown): Buffer {
+    this.validatePropertyValue(dpt, "value", true, value, "number", { enum: enumerationCodes(values) });
+    return Buffer.from([value as number]);
   }
 
   /**
@@ -684,34 +754,36 @@ export class KnxDataEncoder extends KNXData {
    */
   private static enumerationCode(dptNum: number, data: unknown): DPT20 {
     const text = typeof data === "object" && data !== null && "value" in data ? data.value : data;
-    const values = enumerationTable(dptNum);
-    if (typeof text !== "string" || values === undefined) return data as DPT20;
+    if (typeof text !== "string") return data as DPT20;
+    const reverse = enumerationReverseMap(dptNum);
+    if (reverse === undefined) return data as DPT20;
 
-    const code = Object.keys(values).find((key) => values[Number(key)] === text);
+    const code = reverse.get(text);
     if (code === undefined) {
       throw new InvalidParametersForDpt({
         dpt: dptNum,
         property: "value",
-        expected: `a code or one of these texts: ${Object.values(values)
-          .map((value) => JSON.stringify(value))
-          .join(", ")}`,
+        expected: enumerationExpectedMessage(dptNum)!,
         received: text,
       });
     }
-    return Number(code);
+    return code;
   }
 
   private static codesOf(values: DptEnumeration) {
-    return Object.keys(values).map(Number);
+    return enumerationCodes(values);
   }
 
   /**
    * Encodes a DPT made up of several fields (DPT_LAYOUTS)
    */
   private static encodeLayout<Dpt extends keyof typeof DPT_LAYOUTS>(dpt: Dpt, data: LayoutData<Dpt>): Buffer {
-    const layout: DptLayout<any> = DPT_LAYOUTS[dpt];
-    const buffer = Buffer.alloc(layout.bits / 8);
-    this.encodeFields(dpt, layout, data, buffer, 0, "");
+    return this.encodeCompiledLayout(dpt, COMPILED_DPT_LAYOUT_MAP.get(dpt)!, data);
+  }
+
+  private static encodeCompiledLayout(dpt: number, compiled: CompiledLayout, data: any): Buffer {
+    const buffer = Buffer.alloc(compiled.byteLength);
+    this.encodeFieldsCompiled(dpt, compiled, data, buffer, 0, "");
     return buffer;
   }
 
@@ -719,9 +791,9 @@ export class KnxDataEncoder extends KNXData {
    * @param position First bit of the structure, counting from the most significant bit of the buffer.
    * @param path Prefix of the property names in the errors (for example "registers[2].").
    */
-  private static encodeFields(
+  private static encodeFieldsCompiled(
     dpt: number,
-    layout: DptLayout<any>,
+    compiled: CompiledLayout,
     data: any,
     buffer: Buffer,
     position: number,
@@ -735,105 +807,157 @@ export class KnxDataEncoder extends KNXData {
         received: data,
       });
     }
-    for (const field of layout.fields) {
-      this.encodeField(dpt, field, data, buffer, position, path);
-      position += field.bits;
+    const fields = compiled.encodeFields;
+    for (let i = 0; i < fields.length; i++) {
+      this.encodeFieldCompiled(dpt, fields[i], data, buffer, position, path);
     }
-    const violation = layout.check?.(data);
-    if (violation) {
-      throw new InvalidParametersForDpt({
-        dpt,
-        property: path + violation.property,
-        expected: violation.expected,
-        received: data[violation.property],
-      });
+    if (compiled.check !== undefined) {
+      const violation = compiled.check(data);
+      if (violation) {
+        throw new InvalidParametersForDpt({
+          dpt,
+          property: path + violation.property,
+          expected: violation.expected,
+          received: data[violation.property],
+        });
+      }
     }
   }
 
-  private static encodeField(
+  private static encodeFieldCompiled(
     dpt: number,
-    field: DptField,
+    field: CompiledEncodeField,
     data: any,
     buffer: Buffer,
-    position: number,
+    basePosition: number,
     path: string,
   ): void {
-    /** Escribe el bit n del campo, contando desde el menos significativo */
-    const setBit = (n: number, value: boolean) =>
-      this.writeBits(buffer, position + field.bits - 1 - n, 1, value ? 1 : 0);
-
-    /** Devuelve una propiedad ya validada. Los errores la nombran con su ruta */
-    const read = (
-      name: string,
-      type: "number" | "string" | "boolean",
-      options?: Parameters<typeof this.validateProperty>[4],
-    ) => {
-      const label = path + name;
-      this.validateProperty(dpt, name in data ? { [label]: data[name] } : {}, label, type, options);
-      return data[name];
-    };
-
-    const readList = (name: string, length: number): any[] => {
-      const list = data[name];
-      if (!Array.isArray(list) || list.length !== length) {
-        throw new InvalidParametersForDpt({
-          dpt,
-          property: path + name,
-          expected: `array of ${length} elements`,
-          received: list,
-        });
-      }
-      return Array.from(list);
-    };
-
     switch (field.kind) {
-      case "reserved":
-      case "unit":
+      case "bitset": {
+        const entries = field.entries;
+        if ((basePosition & 7) === 0) {
+          const baseByte = basePosition >> 3;
+          for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            const val = data[e.name];
+            if (typeof val !== "boolean") {
+              this.validatePropertyValue(dpt, path + e.name, e.name in data, val, "boolean");
+            }
+            if (val) buffer[baseByte + e.relByte] |= e.bitMask;
+          }
+        } else {
+          for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            const val = data[e.name];
+            if (typeof val !== "boolean") {
+              this.validatePropertyValue(dpt, path + e.name, e.name in data, val, "boolean");
+            }
+            if (val) {
+              const pos = basePosition + e.bitPos;
+              buffer[pos >> 3] |= 1 << (7 - (pos & 7));
+            }
+          }
+        }
         return;
+      }
 
-      case "bitset":
-        field.names.forEach((name, n) => {
-          if (name !== null) setBit(n, read(name, "boolean"));
-        });
+      case "channels": {
+        const list = data[field.name];
+        const bits = field.bits;
+        if (!Array.isArray(list) || list.length !== bits) {
+          throw new InvalidParametersForDpt({
+            dpt,
+            property: path + field.name,
+            expected: `array of ${bits} elements`,
+            received: list,
+          });
+        }
+        const endBit = basePosition + field.bitOffset + bits - 1;
+        for (let n = 0; n < bits; n++) {
+          const value = list[n];
+          if (typeof value !== "boolean") {
+            this.validatePropertyValue(dpt, `${path}${field.name}[${n}]`, true, value, "boolean");
+          }
+          if (value) {
+            const pos = endBit - n;
+            buffer[pos >> 3] |= 1 << (7 - (pos & 7));
+          }
+        }
         return;
-
-      case "channels":
-        readList(field.name, field.bits).forEach((value, n) => {
-          const label = `${path}${field.name}[${n}]`;
-          this.validateProperty(dpt, { [label]: value }, label, "boolean");
-          setBit(n, value);
-        });
-        return;
+      }
 
       case "number": {
-        const { min, max, integer, offset, span, per } = field;
-        const value = read(field.name, "number", { min, max, integer });
-        this.writeBits(buffer, position, field.bits, Math.round(((value - offset) / span) * per));
+        const val = data[field.name];
+        if (
+          typeof val !== "number" ||
+          !Number.isFinite(val) ||
+          (field.integer && !Number.isInteger(val)) ||
+          val < field.min ||
+          val > field.max
+        ) {
+          this.validatePropertyValue(dpt, path + field.name, field.name in data, val, "number", {
+            min: field.min,
+            max: field.max,
+            integer: field.integer,
+          });
+        }
+        this.writeBits(
+          buffer,
+          basePosition + field.bitOffset,
+          field.bits,
+          Math.round(((val - field.offset) / field.span) * field.per),
+        );
         return;
       }
 
-      case "enumeration":
-        this.writeBits(buffer, position, field.bits, read(field.name, "number", { enum: this.codesOf(field.values) }));
+      case "enumeration": {
+        const val = data[field.name];
+        if (typeof val !== "number" || !Number.isFinite(val) || !field.codes.includes(val)) {
+          this.validatePropertyValue(dpt, path + field.name, field.name in data, val, "number", {
+            enum: field.codes,
+          });
+        }
+        this.writeBits(buffer, basePosition + field.bitOffset, field.bits, val);
         return;
+      }
 
       case "float": {
-        if (field.bits === 16 && data[field.name] === null) {
-          buffer.writeUInt16BE(0x7fff, position / 8);
-          return;
+        const val = data[field.name];
+        const byteOffset = (basePosition >> 3) + field.byteOffset;
+        if (field.bits === 16) {
+          if (val === null) {
+            buffer.writeUInt16BE(0x7fff, byteOffset);
+            return;
+          }
+          if (typeof val !== "number" || !Number.isFinite(val) || val < field.min || val > field.max) {
+            this.validatePropertyValue(dpt, path + field.name, field.name in data, val, "number", {
+              min: field.min,
+              max: field.max,
+            });
+          }
+          buffer.writeUInt16BE(this.encodeDpt9Uint16(val), byteOffset);
+        } else {
+          if (typeof val !== "number" || !Number.isFinite(val) || val < field.min || val > field.max) {
+            this.validatePropertyValue(dpt, path + field.name, field.name in data, val, "number", {
+              min: field.min,
+              max: field.max,
+            });
+          }
+          buffer.writeFloatBE(val, byteOffset);
         }
-        const value = read(field.name, "number", { min: field.min, max: field.max });
-        (field.bits === 16 ? this.encodeDpt9(value) : this.encodeDpt14(value)).copy(buffer, position / 8);
         return;
       }
 
       case "text": {
-        const maxLength = field.bits / 8 - 1;
-        const text = read(field.name, "string", {
-          custom: (val: string) =>
-            (Buffer.byteLength(val) <= maxLength && !val.includes("\0")) ||
-            `Text must not contain NUL characters nor exceed ${maxLength} bytes in UTF-8`,
-        });
-        buffer.write(text, position / 8);
+        const text = data[field.name];
+        if (typeof text !== "string" || text.includes("\0") || Buffer.byteLength(text) > field.maxBytes) {
+          this.validatePropertyValue(dpt, path + field.name, field.name in data, text, "string", {
+            custom: (val: string) =>
+              (Buffer.byteLength(val) <= field.maxBytes && !val.includes("\0")) ||
+              `Text must not contain NUL characters nor exceed ${field.maxBytes} bytes in UTF-8`,
+          });
+        }
+        buffer.write(text, (basePosition >> 3) + field.byteOffset);
         return;
       }
 
@@ -847,12 +971,25 @@ export class KnxDataEncoder extends KNXData {
             received: undefined,
           });
         }
+        const byteOffset = (basePosition >> 3) + field.byteOffset;
         if (status === undefined) {
-          buffer[position / 8] = read("command", "number", { enum: this.codesOf(VALUE_COMMAND) });
+          if (typeof command !== "number" || !Number.isFinite(command) || !VALUE_COMMAND_CODES.includes(command)) {
+            this.validatePropertyValue(dpt, `${path}command`, "command" in data, command, "number", {
+              enum: VALUE_COMMAND_CODES,
+            });
+          }
+          buffer[byteOffset] = command;
           return;
         }
-        this.encodeFields(dpt, STATUS, status, buffer, position, `${path}status.`);
-        const octet = buffer[position / 8];
+        this.encodeFieldsCompiled(
+          dpt,
+          COMPILED_STATUS_LAYOUT,
+          status,
+          buffer,
+          basePosition + field.bitOffset,
+          `${path}status.`,
+        );
+        const octet = buffer[byteOffset];
         if (command !== undefined && command !== octet) {
           throw new InvalidParametersForDpt({
             dpt,
@@ -865,14 +1002,24 @@ export class KnxDataEncoder extends KNXData {
       }
 
       case "group": {
-        const { name, layout, count } = field;
+        const { name, compiled, bits, count } = field;
+        const pos = basePosition + field.bitOffset;
         if (count === undefined) {
-          this.encodeFields(dpt, layout, data[name], buffer, position, `${path}${name}.`);
+          this.encodeFieldsCompiled(dpt, compiled, data[name], buffer, pos, `${path}${name}.`);
           return;
         }
-        readList(name, count).forEach((item, index) => {
-          this.encodeFields(dpt, layout, item, buffer, position + index * layout.bits, `${path}${name}[${index}].`);
-        });
+        const list = data[name];
+        if (!Array.isArray(list) || list.length !== count) {
+          throw new InvalidParametersForDpt({
+            dpt,
+            property: path + name,
+            expected: `array of ${count} elements`,
+            received: list,
+          });
+        }
+        for (let index = 0; index < count; index++) {
+          this.encodeFieldsCompiled(dpt, compiled, list[index], buffer, pos + index * bits, `${path}${name}[${index}].`);
+        }
         return;
       }
     }
@@ -882,8 +1029,33 @@ export class KnxDataEncoder extends KNXData {
    * Writes an integer, most significant bit first. Negative numbers are written in two's complement.
    */
   private static writeBits(buffer: Buffer, position: number, bits: number, value: number): void {
+    if (bits === 1) {
+      if (value & 1) buffer[position >> 3] |= 1 << (7 - (position & 7));
+      return;
+    }
+    if ((position & 7) === 0) {
+      const bytePos = position >> 3;
+      if (bits === 8) {
+        buffer[bytePos] = value & 0xff;
+        return;
+      }
+      if (bits === 16) {
+        buffer.writeUInt16BE(value & 0xffff, bytePos);
+        return;
+      }
+      if (bits === 24) {
+        buffer[bytePos] = (value >> 16) & 0xff;
+        buffer[bytePos + 1] = (value >> 8) & 0xff;
+        buffer[bytePos + 2] = value & 0xff;
+        return;
+      }
+      if (bits === 32) {
+        buffer.writeUInt32BE(value >>> 0, bytePos);
+        return;
+      }
+    }
     for (let i = position + bits - 1; i >= position; i--) {
-      buffer[i >> 3] |= (value & 1) << (7 - (i & 7));
+      if (value & 1) buffer[i >> 3] |= 1 << (7 - (i & 7));
       value = Math.floor(value / 2);
     }
   }
@@ -894,7 +1066,7 @@ export class KnxDataEncoder extends KNXData {
   public static isShortDpt(dpt: any): boolean {
     // DPT 1 (1 bit), 2 (2 bits), 3 (4 bits), 23 (2 bits) y 31 (3 bits) son "short"
     const main = this.getMainDpt(dpt);
-    return main !== null && [1, 2, 3, 23, 31].includes(main);
+    return main !== null && SHORT_MAINS.has(main);
   }
 
   // #region Method for encoding dpts
@@ -906,213 +1078,408 @@ export class KnxDataEncoder extends KNXData {
     const dptNum = this.resolveDpt(dpt);
     if (dptNum === null) throw new DPTNotFound();
 
-    const validData = this.validateDptData(dptNum, this.enumerationCode(dptNum, data));
+    if (data === undefined || data === null) {
+      throw new InvalidParametersForDpt({
+        dpt: dptNum,
+        property: "value",
+        expected: "valid data",
+        received: data,
+        reason: "Input data is null or undefined",
+      });
+    }
+
+    const rawData: unknown = this.enumerationCode(dptNum, data);
+    let val: any = rawData;
+    if (this.isValueOnlyDpt(dptNum)) {
+      if (typeof rawData === "object" && rawData !== null) {
+        if (!("value" in rawData)) {
+          throw new InvalidParametersForDpt({
+            dpt: dptNum,
+            property: "value",
+            expected: "object containing property 'value' or primitive value",
+            received: rawData,
+            reason: "Missing required property 'value'",
+          });
+        }
+        val = (rawData as { value: any }).value;
+      }
+    }
 
     switch (dptNum) {
       case 1:
-        return this.encodeDpt1(validData as DPT1);
+        this.validatePropertyValue(1, "value", true, val, "boolean");
+        return Buffer.from([val ? 0x01 : 0x00]);
       case 2:
-        return this.encodeDpt2(validData as DPT2);
+        this.validateProperty(2, rawData, "control", "number", { enum: BINARY_ENUM });
+        this.validateProperty(2, rawData, "value", "number", { enum: BINARY_ENUM });
+        return this.encodeDpt2(rawData as DPT2);
       case 3007:
-        return this.encodeDpt3007(validData as DPT3);
+        this.validateProperty(3007, rawData, "control", "number", { enum: BINARY_ENUM });
+        this.validateProperty(3007, rawData, "stepCode", "number", { min: 0, max: 7, integer: true });
+        return this.encodeDpt3007(rawData as DPT3);
       case 3008:
-        return this.encodeDpt3008(validData as DPT3);
+        this.validateProperty(3008, rawData, "control", "number", { enum: BINARY_ENUM });
+        this.validateProperty(3008, rawData, "stepCode", "number", { min: 0, max: 7, integer: true });
+        return this.encodeDpt3008(rawData as DPT3);
       case 4:
       case 4001:
-        return this.encodeDpt4001(validData as DPT4);
+        this.validateProperty(dptNum, rawData, "char", "string", {
+          custom: (s: string) => {
+            if (s.length !== 1) return "String must contain exactly one character";
+            if ((s.charCodeAt(0) & 0x80) !== 0) return "Character out of ASCII range (MSB must be 0)";
+            return true;
+          },
+        });
+        return this.encodeDpt4001(rawData as DPT4);
       case 4002:
-        return this.encodeDpt4002(validData as DPT4);
+        this.validateProperty(4002, rawData, "char", "string", {
+          custom: (s: string) =>
+            (s.length === 1 && this.isLatin1(s)) || "String must contain exactly one ISO-8859-1 character",
+        });
+        return Buffer.from((rawData as DPT4).char, "latin1");
       case 5:
-        return this.encodeDpt5(validData as DPT5);
-      case 5001:
-        return this.encodeDpt5001(validData as DPT5001);
-      case 5002:
-        return this.encodeDpt5002(validData as DPT5002);
-      case 5003:
-        return this.encodeDpt5003(validData as DPT5002);
       case 5004:
-        return this.encodeDpt5004(validData as DPT5);
-      case 5006:
-        return this.encodeDpt5006(validData as DPT5);
       case 5010:
-        return this.encodeDpt5010(validData as DPT5);
+        this.validatePropertyValue(dptNum, "value", true, val, "number", { min: 0, max: 255 });
+        return Buffer.from([Math.round(val)]);
+      case 5001:
+        this.validatePropertyValue(5001, "value", true, val, "number", { min: 0, max: 100 });
+        return Buffer.from([Math.round((val / 100) * 255)]);
+      case 5002:
+      case 5003:
+        this.validatePropertyValue(dptNum, "value", true, val, "number", { min: 0, max: 360 });
+        return Buffer.from([Math.round((val / 360) * 255)]);
+      case 5006:
+        this.validatePropertyValue(5006, "value", true, val, "number", { min: 0, max: 254, integer: true });
+        return Buffer.from([val]);
       case 6:
       case 6001:
-      case 6010:
-        return this.encodeDpt6(validData as DPT6);
+      case 6010: {
+        this.validatePropertyValue(dptNum, "value", true, val, "number", { min: -128, max: 127 });
+        const buf = Buffer.alloc(1);
+        buf.writeInt8(val, 0);
+        return buf;
+      }
       case 6020:
-        return this.encodeDpt6020(validData as DPT6020);
+        this.validateProperty(6020, rawData, "status", "number", { enum: BINARY_ENUM });
+        this.validateProperty(6020, rawData, "mode", "number", { min: 0, max: 7, integer: true });
+        return this.encodeDpt6020(rawData as DPT6020);
       case 7:
-        return this.encodeDpt7(validData as DPT7);
       case 7001:
-        return this.encodeDpt7001(validData as DPT7);
       case 7002:
-        return this.encodeDpt7002(validData as DPT7);
-      case 7003:
-        return this.encodeDpt7003(validData as DPT7);
-      case 7004:
-        return this.encodeDpt7004(validData as DPT7);
       case 7005:
-        return this.encodeDpt7005(validData as DPT7);
       case 7006:
-        return this.encodeDpt7006(validData as DPT7);
       case 7007:
-        return this.encodeDpt7007(validData as DPT7);
       case 7011:
-        return this.encodeDpt7011(validData as DPT7);
       case 7012:
-        return this.encodeDpt7012(validData as DPT7);
       case 7013:
-        return this.encodeDpt7013(validData as DPT7);
-      case 7600:
-        return this.encodeDpt7600(validData as DPT7);
+      case 7600: {
+        this.validatePropertyValue(dptNum, "value", true, val, "number", { min: 0, max: 65535 });
+        const buf = Buffer.alloc(2);
+        buf.writeUInt16BE(Math.round(val), 0);
+        return buf;
+      }
+      case 7003: {
+        this.validatePropertyValue(7003, "value", true, val, "number", {
+          custom: (n: number) => {
+            const scaled = Math.round(n * 100);
+            return scaled >= 0 && scaled <= 65535 ? true : "Scaled value (value * 100) must be between 0 and 65535";
+          },
+        });
+        const buf = Buffer.alloc(2);
+        buf.writeUInt16BE(Math.round(val * 100), 0);
+        return buf;
+      }
+      case 7004: {
+        this.validatePropertyValue(7004, "value", true, val, "number", {
+          custom: (n: number) => {
+            const scaled = Math.round(n * 10);
+            return scaled >= 0 && scaled <= 65535 ? true : "Scaled value (value * 10) must be between 0 and 65535";
+          },
+        });
+        const buf = Buffer.alloc(2);
+        buf.writeUInt16BE(Math.round(val * 10), 0);
+        return buf;
+      }
       case 8:
-        return this.encodeDpt8(validData as DPT8);
       case 8001:
-        return this.encodeDpt8001(validData as DPT8);
       case 8002:
-        return this.encodeDpt8002(validData as DPT8);
-      case 8003:
-        return this.encodeDpt8003(validData as DPT8);
-      case 8004:
-        return this.encodeDpt8004(validData as DPT8);
       case 8005:
-        return this.encodeDpt8005(validData as DPT8);
       case 8006:
-        return this.encodeDpt8006(validData as DPT8);
       case 8007:
-        return this.encodeDpt8007(validData as DPT8);
-      case 8010:
-        return this.encodeDpt8010(validData as DPT8);
       case 8011:
-        return this.encodeDpt8011(validData as DPT8);
-      case 8012:
-        return this.encodeDpt8012(validData as DPT8);
-      case 9:
-        return this.encodeDpt9(validData as DPT9);
+      case 8012: {
+        this.validatePropertyValue(dptNum, "value", true, val, "number", { min: -32768, max: 32767 });
+        const buf = Buffer.alloc(2);
+        buf.writeInt16BE(Math.round(val), 0);
+        return buf;
+      }
+      case 8003: {
+        this.validatePropertyValue(8003, "value", true, val, "number", { min: -327.68, max: 327.67 });
+        const buf = Buffer.alloc(2);
+        buf.writeInt16BE(Math.round(val * 100), 0);
+        return buf;
+      }
+      case 8004: {
+        this.validatePropertyValue(8004, "value", true, val, "number", { min: -3276.8, max: 3276.7 });
+        const buf = Buffer.alloc(2);
+        buf.writeInt16BE(Math.round(val * 10), 0);
+        return buf;
+      }
+      case 8010: {
+        this.validatePropertyValue(8010, "value", true, val, "number", { min: -327.68, max: 327.66 });
+        const buf = Buffer.alloc(2);
+        buf.writeInt16BE(Math.round(val * 100), 0);
+        return buf;
+      }
+      case 9: {
+        this.validatePropertyValue(9, "value", true, val, "number", { min: -671088.64, max: 670433.28 });
+        const buf = Buffer.alloc(2);
+        buf.writeUInt16BE(this.encodeDpt9Uint16(val), 0);
+        return buf;
+      }
       case 10001:
-        return this.encodeDpt10001(validData as DPT10001);
+        this.validateProperty(10001, rawData, "day", "number", { min: 0, max: 7, integer: true });
+        this.validateProperty(10001, rawData, "hour", "number", { min: 0, max: 23, integer: true });
+        this.validateProperty(10001, rawData, "minutes", "number", { min: 0, max: 59, integer: true });
+        this.validateProperty(10001, rawData, "seconds", "number", { min: 0, max: 59, integer: true });
+        return this.encodeDpt10001(rawData as DPT10001);
       case 11001:
-        return this.encodeDpt11001(validData as DPT11001);
+        this.validateProperty(11001, rawData, "day", "number", { min: 1, max: 31, integer: true });
+        this.validateProperty(11001, rawData, "month", "number", { min: 1, max: 12, integer: true });
+        this.validateProperty(11001, rawData, "year", "number", { min: 1990, max: 2089, integer: true });
+        return this.encodeDpt11001(rawData as DPT11001);
       case 12:
       case 12001:
-        return this.encodeDpt12001(validData as DPT12001);
       case 12100:
-        return this.encodeDpt12100(validData as DPT12001);
       case 12101:
-        return this.encodeDpt12101(validData as DPT12001);
       case 12102:
-        return this.encodeDpt12102(validData as DPT12001);
       case 121200:
-        return this.encodeDpt121200(validData as DPT12001);
-      case 121201:
-        return this.encodeDpt121201(validData as DPT12001);
+      case 121201: {
+        this.validatePropertyValue(dptNum, "value", true, val, "number", { min: 0, max: 0xffffffff });
+        const buf = Buffer.alloc(4);
+        buf.writeUInt32BE(Math.round(val), 0);
+        return buf;
+      }
       case 13:
       case 13001:
-        return this.encodeDpt13001(validData as DPT13001);
-      case 13002:
-        return this.encodeDpt13002(validData as DPT13001);
       case 13010:
-        return this.encodeDpt13010(validData as DPT13001);
       case 13011:
-        return this.encodeDpt13011(validData as DPT13001);
       case 13012:
-        return this.encodeDpt13012(validData as DPT13001);
       case 13013:
-        return this.encodeDpt13013(validData as DPT13001);
       case 13014:
-        return this.encodeDpt13014(validData as DPT13001);
       case 13015:
-        return this.encodeDpt13015(validData as DPT13001);
       case 13016:
-        return this.encodeDpt13016(validData as DPT13001);
       case 13100:
-        return this.encodeDpt13100(validData as DPT13001);
       case 131200:
-        return this.encodeDpt131200(validData as DPT13001);
-      case 131201:
-        return this.encodeDpt131201(validData as DPT13001);
-      case 14:
-        return this.encodeDpt14(validData as DPT14);
+      case 131201: {
+        this.validatePropertyValue(dptNum, "value", true, val, "number", { min: -2147483648, max: 2147483647 });
+        const buf = Buffer.alloc(4);
+        buf.writeInt32BE(Math.round(val), 0);
+        return buf;
+      }
+      case 13002: {
+        this.validatePropertyValue(13002, "value", true, val, "number", {
+          custom: (n: number) => {
+            const raw = Math.round(n * 10000);
+            return raw >= -2147483648 && raw <= 2147483647
+              ? true
+              : "Scaled value (value * 10000) must be between -2147483648 and 2147483647";
+          },
+        });
+        const buf = Buffer.alloc(4);
+        buf.writeInt32BE(Math.round(val * 10000), 0);
+        return buf;
+      }
+      case 14: {
+        this.validatePropertyValue(14, "value", true, val, "number");
+        const buf = Buffer.alloc(4);
+        buf.writeFloatBE(val, 0);
+        return buf;
+      }
       case 15:
-        return this.encodeDpt15(validData as DPT15);
+        this.validateProperty(15, rawData, "D6", "number", { min: 0, max: 9, integer: true });
+        this.validateProperty(15, rawData, "D5", "number", { min: 0, max: 9, integer: true });
+        this.validateProperty(15, rawData, "D4", "number", { min: 0, max: 9, integer: true });
+        this.validateProperty(15, rawData, "D3", "number", { min: 0, max: 9, integer: true });
+        this.validateProperty(15, rawData, "D2", "number", { min: 0, max: 9, integer: true });
+        this.validateProperty(15, rawData, "D1", "number", { min: 0, max: 9, integer: true });
+        this.validateProperty(15, rawData, "E", "number", { enum: BINARY_ENUM });
+        this.validateProperty(15, rawData, "P", "number", { enum: BINARY_ENUM });
+        this.validateProperty(15, rawData, "D", "number", { enum: BINARY_ENUM });
+        this.validateProperty(15, rawData, "C", "number", { enum: BINARY_ENUM });
+        this.validateProperty(15, rawData, "index", "number", { min: 0, max: 15, integer: true });
+        return this.encodeDpt15(rawData as DPT15);
       case 16:
-        return this.encodeDpt16(validData as DPT16);
-      case 16001:
-        return this.encodeDpt16001(validData as DPT16);
-      case 16002:
-        return this.encodeDpt16002(validData as DPT16002);
+        this.validateProperty(16, rawData, "text", "string", {
+          custom: (s: string) => {
+            for (let i = 0; i < Math.min(s.length, 14); i++) {
+              if (s.charCodeAt(i) > 127) return `Character "${s[i]}" is not in ASCII range`;
+            }
+            return true;
+          },
+        });
+        return this.encodeDpt16(rawData as DPT16);
+      case 16001: {
+        this.validateProperty(16001, rawData, "text", "string", {
+          custom: (s: string) => this.isLatin1(s.slice(0, 14)) || "Text must only contain ISO-8859-1 characters",
+        });
+        const buf = Buffer.alloc(14);
+        buf.write((rawData as DPT16).text, "latin1");
+        return buf;
+      }
+      case 16002: {
+        let cleanedHex = "";
+        this.validateProperty(16002, rawData, "hex", "string", {
+          custom: (s: string) => {
+            cleanedHex = s.replace(/\s+/g, "");
+            if (cleanedHex.length % 2 !== 0) return "Hex string must have an even number of digits";
+            if (cleanedHex.length / 2 > 14) return "Hex string is too long; maximum 14 bytes (28 digits)";
+            if (!/^[0-9a-fA-F]*$/.test(cleanedHex)) return "Hex string must contain valid hexadecimal characters";
+            return true;
+          },
+        });
+        const buf = Buffer.alloc(14);
+        if (cleanedHex.length > 0) buf.write(cleanedHex, 0, "hex");
+        return buf;
+      }
       case 17001:
-        return this.encodeDpt17001(validData as DPT17001);
+        this.validatePropertyValue(17001, "value", true, val, "number", { min: 0, max: 63, integer: true });
+        return Buffer.from([val]);
       case 20:
-        return this.encodeDpt20(validData as DPT20);
+        this.validatePropertyValue(20, "value", true, val, "number", { min: 0, max: 255 });
+        return this.encodeDpt20(val as DPT20);
       case 20001:
-        return this.encodeDpt20001(validData as EnumeratedInput<20001>);
       case 20002:
-        return this.encodeDpt20002(validData as EnumeratedInput<20002>);
       case 20003:
-        return this.encodeDpt20003(validData as EnumeratedInput<20003>);
       case 20004:
-        return this.encodeDpt20004(validData as EnumeratedInput<20004>);
       case 20005:
-        return this.encodeDpt20005(validData as EnumeratedInput<20005>);
       case 20006:
-        return this.encodeDpt20006(validData as EnumeratedInput<20006>);
       case 20007:
-        return this.encodeDpt20007(validData as EnumeratedInput<20007>);
       case 20008:
-        return this.encodeDpt20008(validData as EnumeratedInput<20008>);
       case 20011:
-        return this.encodeDpt20011(validData as EnumeratedInput<20011>);
       case 20012:
-        return this.encodeDpt20012(validData as EnumeratedInput<20012>);
       case 20013:
-        return this.encodeDpt20013(validData as EnumeratedInput<20013>);
       case 20014:
-        return this.encodeDpt20014(validData as EnumeratedInput<20014>);
       case 20017:
-        return this.encodeDpt20017(validData as EnumeratedInput<20017>);
       case 20020:
-        return this.encodeDpt20020(validData as EnumeratedInput<20020>);
       case 20021:
-        return this.encodeDpt20021(validData as EnumeratedInput<20021>);
       case 20022:
-        return this.encodeDpt20022(validData as EnumeratedInput<20022>);
-      case 24001:
-        return this.encodeDpt24001(validData as DPT28001);
+        this.validatePropertyValue(dptNum, "value", true, val, "number", {
+          enum: enumerationCodes(OWN_METHOD_ENUMERATIONS[dptNum as keyof typeof OWN_METHOD_ENUMERATIONS]),
+        });
+        return Buffer.from([val]);
+      case 24001: {
+        this.validatePropertyValue(24001, "value", true, val, "string", {
+          custom: (s: string) =>
+            (this.isLatin1(s) && !s.includes("\0")) || "Text must only contain ISO-8859-1 characters, without NUL",
+        });
+        const buf = Buffer.alloc(val.length + 1);
+        buf.write(val, 0, "latin1");
+        buf[val.length] = 0;
+        return buf;
+      }
       case 27001:
-        return this.encodeDpt27001(validData as DPT27001);
+        this.validateProperty(27001, rawData, "mask", "number", { min: 0, max: 0xffff, integer: true });
+        this.validateProperty(27001, rawData, "status", "number", { min: 0, max: 0xffff, integer: true });
+        return this.encodeDpt27001(rawData as DPT27001);
       case 28:
-      case 28001:
-        return this.encodeDpt28001(validData as DPT28001);
+      case 28001: {
+        this.validatePropertyValue(dptNum, "value", true, val, "string", {
+          custom: (s: string) => !s.includes("\0") || "Text must not contain NUL characters",
+        });
+        const byteLen = Buffer.byteLength(val, "utf8");
+        const buf = Buffer.alloc(byteLen + 1);
+        buf.write(val, 0, byteLen, "utf8");
+        buf[byteLen] = 0;
+        return buf;
+      }
       case 29:
-        return this.encodeDpt29(validData as DPT29);
       case 29010:
-        return this.encodeDpt29010(validData as DPT29);
       case 29011:
-        return this.encodeDpt29011(validData as DPT29);
-      case 29012:
-        return this.encodeDpt29012(validData as DPT29);
-      case 231001:
-        return this.encodeDpt231001(validData as DPT231001);
-      case 232600:
-        return this.encodeDpt232600(validData as DPT232600);
+      case 29012: {
+        this.validatePropertyValue(dptNum, "value", true, val, "bigint", {
+          min: -9223372036854775808n,
+          max: 9223372036854775807n,
+        });
+        const buf = Buffer.alloc(8);
+        buf.writeBigInt64BE(val, 0);
+        return buf;
+      }
+      case 231001: {
+        this.validateProperty(231001, rawData, "language", "string", { custom: this.isAlpha2 });
+        this.validateProperty(231001, rawData, "region", "string", { custom: this.isAlpha2 });
+        const d = rawData as DPT231001;
+        return Buffer.from(`${d.language.toLowerCase()}${d.region.toUpperCase()}`, "latin1");
+      }
+      case 232600: {
+        this.validateProperty(232600, rawData, "R", "number", { min: 0, max: 255, integer: true });
+        this.validateProperty(232600, rawData, "G", "number", { min: 0, max: 255, integer: true });
+        this.validateProperty(232600, rawData, "B", "number", { min: 0, max: 255, integer: true });
+        const d = rawData as DPT232600;
+        return Buffer.from([d.R, d.G, d.B]);
+      }
       case 234001:
-        return this.encodeDpt234001(validData as DPT234001);
+        this.validatePropertyValue(234001, "value", true, val, "string", { custom: this.isAlpha2 });
+        return Buffer.from((val as string).toLowerCase(), "latin1");
       case 234002:
-        return this.encodeDpt234002(validData as DPT234001);
+        this.validatePropertyValue(234002, "value", true, val, "string", { custom: this.isAlpha2 });
+        return Buffer.from((val as string).toUpperCase(), "latin1");
       case 238600:
-        return this.encodeDpt238600(validData as DPT238600);
+        this.validateProperty(238600, rawData, "BF", "number", { enum: BINARY_ENUM });
+        this.validateProperty(238600, rawData, "LF", "number", { enum: BINARY_ENUM });
+        this.validateProperty(238600, rawData, "Addr", "number", { min: 0, max: 63, integer: true });
+        return this.encodeDpt238600(rawData as DPT238600);
       case 245600:
-        return this.encodeDpt245600(validData as DPT245600);
+        this.validateProperty(245600, rawData, "LTRF", "number", { min: 0, max: 15, integer: true });
+        this.validateProperty(245600, rawData, "LTRD", "number", { min: 0, max: 15, integer: true });
+        this.validateProperty(245600, rawData, "LTRP", "number", { min: 0, max: 15, integer: true });
+        this.validateProperty(245600, rawData, "SF", "number", { min: 0, max: 3, integer: true });
+        this.validateProperty(245600, rawData, "SD", "number", { min: 0, max: 3, integer: true });
+        this.validateProperty(245600, rawData, "SP", "number", { min: 0, max: 3, integer: true });
+        this.validateProperty(245600, rawData, "LDTR", "number", { min: 0, max: 510, integer: true });
+        this.validateProperty(245600, rawData, "LPDTR", "number", { min: 0, max: 255, integer: true });
+        return this.encodeDpt245600(rawData as DPT245600);
       case 250600:
-        return this.encodeDpt250600(validData as DPT250600);
+        this.validateProperty(250600, rawData, "cCT", "number", { enum: BINARY_ENUM });
+        this.validateProperty(250600, rawData, "stepCodeCT", "number", { min: 0, max: 7, integer: true });
+        this.validateProperty(250600, rawData, "cB", "number", { enum: BINARY_ENUM });
+        this.validateProperty(250600, rawData, "stepCodeB", "number", { min: 0, max: 7, integer: true });
+        this.validateProperty(250600, rawData, "validCT", "number", { enum: BINARY_ENUM });
+        this.validateProperty(250600, rawData, "validB", "number", { enum: BINARY_ENUM });
+        return this.encodeDpt250600(rawData as DPT250600);
       case 251600:
-        return this.encodeDpt251600(validData as DPT251600);
-      case 267001:
-        return this.encodeDpt267001(validData as DPT267001);
-      default:
-        return this.encodeFromTables(dptNum, validData);
+        this.validateProperty(251600, rawData, "R", "number", { min: 0, max: 255, integer: true });
+        this.validateProperty(251600, rawData, "G", "number", { min: 0, max: 255, integer: true });
+        this.validateProperty(251600, rawData, "B", "number", { min: 0, max: 255, integer: true });
+        this.validateProperty(251600, rawData, "W", "number", { min: 0, max: 255, integer: true });
+        this.validateProperty(251600, rawData, "mR", "number", { enum: BINARY_ENUM });
+        this.validateProperty(251600, rawData, "mG", "number", { enum: BINARY_ENUM });
+        this.validateProperty(251600, rawData, "mB", "number", { enum: BINARY_ENUM });
+        this.validateProperty(251600, rawData, "mW", "number", { enum: BINARY_ENUM });
+        return this.encodeDpt251600(rawData as DPT251600);
+      case 267001: {
+        this.validateProperty(267001, rawData, "text", "string", {
+          custom: (s: string) => !s.includes("\0") || "Text must not contain NUL characters",
+        });
+        const d = rawData as DPT267001;
+        const textBytes = Buffer.byteLength(d.text, "utf8");
+        const buf = Buffer.alloc(8 + textBytes + 1);
+        this.encodeFieldsCompiled(267001, COMPILED_DPT_LAYOUT_MAP.get(19001)!, d.dateTime, buf, 0, "dateTime.");
+        buf.write(d.text, 8, textBytes, "utf8");
+        return buf;
+      }
+      default: {
+        const enumValues = DPT_ENUMERATIONS_MAP.get(dptNum);
+        if (enumValues !== undefined) {
+          return this.encodeEnumerationValidated(dptNum, enumValues, val);
+        }
+        const compiled = COMPILED_DPT_LAYOUT_MAP.get(dptNum);
+        if (compiled !== undefined) {
+          return this.encodeCompiledLayout(dptNum, compiled, rawData);
+        }
+        throw new DPTNotFound();
+      }
     }
   }
 
@@ -1131,19 +1498,19 @@ export class KnxDataEncoder extends KNXData {
 
   // #region DPTEnum
 
+  private static readonly _dptEnum = Object.freeze([
+    ...WITH_OWN_ENCODING,
+    ...DPT_ENUMERATION_IDS,
+    ...DPT_LAYOUT_IDS,
+  ] as const);
+  protected static readonly _dptSet: ReadonlySet<number> = new Set(KnxDataEncoder._dptEnum);
+  protected static readonly _resolveCache = new Map<string | number, number>();
+
   /**
    * List of all available DPTs
    */
   static get dptEnum() {
-    const withOwnEncoding = [
-      1, 2, 3007, 3008, 4001, 4002, 5, 5001, 5002, 5003, 5004, 5006, 5010, 6, 6001, 6010, 6020, 7, 7001, 7002, 7003,
-      7004, 7005, 7006, 7007, 7011, 7012, 7013, 7600, 8, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8010, 8011, 8012, 9,
-      10001, 11001, 12, 12001, 12100, 12101, 12102, 121200, 121201, 13, 13001, 13002, 13010, 13011, 13012, 13013, 13014,
-      13015, 13016, 13100, 131200, 131201, 14, 15, 16, 16001, 16002, 17001, 20, 20001, 20002, 20003, 20004, 20005,
-      20006, 20007, 20008, 20011, 20012, 20013, 20014, 20017, 20020, 20021, 20022, 24001, 27001, 28001, 29, 29010,
-      29011, 29012, 231001, 232600, 234001, 234002, 238600, 245600, 250600, 251600, 267001,
-    ] as const;
-    return [...withOwnEncoding, ...DPT_ENUMERATION_IDS, ...DPT_LAYOUT_IDS] as const;
+    return this._dptEnum;
   }
 
   /**
@@ -1248,7 +1615,7 @@ export class KnxDataEncoder extends KNXData {
   static encodeDpt5001(data: DPT5001): Buffer {
     const value = this.extractValue(data);
     const encodedValue = Math.round((value / 100) * 255);
-    return this.encodeDpt5({ value: encodedValue });
+    return this.encodeDpt5(encodedValue);
   }
 
   /**
@@ -1257,7 +1624,7 @@ export class KnxDataEncoder extends KNXData {
   static encodeDpt5002(data: DPT5002): Buffer {
     const value = this.extractValue(data);
     const encodedValue = Math.round((value / 360) * 255);
-    return this.encodeDpt5({ value: encodedValue });
+    return this.encodeDpt5(encodedValue);
   }
 
   /** DPT 5.003: DPT_Angle */
@@ -1354,7 +1721,7 @@ export class KnxDataEncoder extends KNXData {
   static encodeDpt7003(data: DPT7): Buffer {
     const value = this.extractValue(data);
     const scaled = Math.round(value * 100);
-    return this.encodeDpt7({ value: scaled });
+    return this.encodeDpt7(scaled);
   }
 
   /**
@@ -1363,7 +1730,7 @@ export class KnxDataEncoder extends KNXData {
   static encodeDpt7004(data: DPT7): Buffer {
     const value = this.extractValue(data);
     const scaled = Math.round(value * 10);
-    return this.encodeDpt7({ value: scaled });
+    return this.encodeDpt7(scaled);
   }
 
   /**
@@ -1446,7 +1813,7 @@ export class KnxDataEncoder extends KNXData {
    * Value in seconds, with a resolution of 10 ms.
    */
   static encodeDpt8003(data: DPT8): Buffer {
-    return this.encodeDpt8({ value: Math.round(this.extractValue(data) * 100) });
+    return this.encodeDpt8(Math.round(this.extractValue(data) * 100));
   }
 
   /**
@@ -1454,7 +1821,7 @@ export class KnxDataEncoder extends KNXData {
    * Value in seconds, with a resolution of 100 ms.
    */
   static encodeDpt8004(data: DPT8): Buffer {
-    return this.encodeDpt8({ value: Math.round(this.extractValue(data) * 10) });
+    return this.encodeDpt8(Math.round(this.extractValue(data) * 10));
   }
 
   /** DPT 8.005: DPT_DeltaTimeSec */
@@ -1478,7 +1845,7 @@ export class KnxDataEncoder extends KNXData {
    */
   static encodeDpt8010(data: DPT8): Buffer {
     const { value } = this.validateDptData(8010, data);
-    return this.encodeDpt8({ value: Math.round(value * 100) });
+    return this.encodeDpt8(Math.round(value * 100));
   }
 
   /** DPT 8.011: DPT_Rotation_Angle */
@@ -1491,11 +1858,10 @@ export class KnxDataEncoder extends KNXData {
     return this.encodeDpt8(data);
   }
 
-  static encodeDpt9(data: DPT9): Buffer {
-    const value = this.extractValue(data);
+  private static encodeDpt9Uint16(value: number): number {
     // 1. Manejo de seguridad para valores no numéricos
     if (isNaN(value) || !isFinite(value)) {
-      return Buffer.from([0x7f, 0xff]);
+      return 0x7fff;
     }
     // Fuera de este rango la mantisa no cabe en 11 bits y el valor se desbordaría
     if (value < -671088.64 || value > 670433.28) {
@@ -1530,8 +1896,11 @@ export class KnxDataEncoder extends KNXData {
     const sign = mInt < 0 ? 1 : 0;
 
     // Ensamblaje según: S | EEEE | MMMMMMMMMM (11 bits de M)
-    const encoded = (sign << 15) | (e << 11) | (mEncoded & 0x7ff);
+    return (sign << 15) | (e << 11) | (mEncoded & 0x7ff);
+  }
 
+  static encodeDpt9(data: DPT9): Buffer {
+    const encoded = this.encodeDpt9Uint16(this.extractValue(data));
     const buffer = Buffer.alloc(2);
     buffer.writeUInt16BE(encoded, 0);
     return buffer;
@@ -1847,11 +2216,8 @@ export class KnxDataEncoder extends KNXData {
       throw new Error("Hex string is too long; maximum 14 bytes (28 digits)");
     }
 
-    let buffer = Buffer.from(cleanedHex, "hex");
-    if (buffer.length < 14) {
-      const padding = Buffer.alloc(14 - buffer.length, 0x00);
-      buffer = Buffer.concat([buffer, padding]);
-    }
+    const buffer = Buffer.alloc(14);
+    if (cleanedHex.length > 0) buffer.write(cleanedHex, 0, "hex");
     return buffer;
   }
 
@@ -2515,9 +2881,11 @@ export class KnxDataEncoder extends KNXData {
    */
   static encodeDpt28001(data: DPT28001): Buffer {
     const value = this.extractValue(data);
-    const utf8Buffer = Buffer.from(value, "utf8");
-    const nullTerminator = Buffer.from([0x00]);
-    return Buffer.concat([utf8Buffer, nullTerminator]);
+    const byteLen = Buffer.byteLength(value, "utf8");
+    const buffer = Buffer.alloc(byteLen + 1);
+    buffer.write(value, 0, byteLen, "utf8");
+    buffer[byteLen] = 0;
+    return buffer;
   }
 
   /**
@@ -3066,23 +3434,12 @@ export class KnxDataEncoder extends KNXData {
     if (LDTR < 0 || LDTR > 510) throw new Error("LDTR must be between 0 and 510");
     if (LPDTR < 0 || LPDTR > 255) throw new Error("LPDTR must be between 0 and 255");
 
-    let encoded = 0;
-    encoded += (LTRF & 0x0f) * Math.pow(2, 44);
-    encoded += (LTRD & 0x0f) * Math.pow(2, 40);
-    encoded += (LTRP & 0x0f) * Math.pow(2, 36);
-    encoded += (SF & 0x03) * Math.pow(2, 30);
-    encoded += (SD & 0x03) * Math.pow(2, 28);
-    encoded += (SP & 0x03) * Math.pow(2, 26);
-    encoded += (LDTR & 0xffff) * Math.pow(2, 8);
-    encoded += LPDTR & 0xff;
-
     const buffer = Buffer.alloc(6);
-    buffer[0] = Math.floor(encoded / Math.pow(2, 40)) & 0xff;
-    buffer[1] = Math.floor(encoded / Math.pow(2, 32)) & 0xff;
-    buffer[2] = Math.floor(encoded / Math.pow(2, 24)) & 0xff;
-    buffer[3] = Math.floor(encoded / Math.pow(2, 16)) & 0xff;
-    buffer[4] = Math.floor(encoded / Math.pow(2, 8)) & 0xff;
-    buffer[5] = encoded & 0xff;
+    buffer[0] = ((LTRF & 0x0f) << 4) | (LTRD & 0x0f);
+    buffer[1] = (LTRP & 0x0f) << 4;
+    buffer[2] = ((SF & 0x03) << 6) | ((SD & 0x03) << 4) | ((SP & 0x03) << 2);
+    buffer.writeUInt16BE(LDTR, 3);
+    buffer[5] = LPDTR & 0xff;
     return buffer;
   }
 

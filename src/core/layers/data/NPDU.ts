@@ -31,7 +31,7 @@ export class NPDU implements ServiceMessage {
     if (length !== undefined) {
       this.length = length;
     } else {
-      this.length = Math.max(0, InstanceOfTPDU.toBuffer().length - 1);
+      this.length = Math.max(0, InstanceOfTPDU.length - 1);
     }
   }
 
@@ -61,20 +61,23 @@ export class NPDU implements ServiceMessage {
     this._addressType = value;
   }
 
-  toBuffer(): Buffer {
-    const tpduBuffer = this.TPDU.toBuffer();
-    const apduLength = Math.max(0, tpduBuffer.length - 1);
+  writeTo(target: Buffer, offset: number): number {
+    const tpduLen = this.TPDU.length;
+    const apduLength = Math.max(0, tpduLen - 1);
 
     // Construcción del Byte NPCI (Octeto 0 del NPDU)
     // Bit 7   : Address Type (0 = Individual, 1 = Group)
     // Bits 6-4: Hop Count (0..7)
     // Bits 3-0: Length LG = longitud de APDU (TPDU.length - 1, 0..15)
-    const npciByte = (this.addressType << 7) | (this._hopCount << 4) | (apduLength & 0x0f);
+    target[offset] = (this.addressType << 7) | (this._hopCount << 4) | (apduLength & 0x0f);
+    this.TPDU.writeTo(target, offset + 1);
+    return 1 + tpduLen;
+  }
 
-    const buffer = Buffer.alloc(1 + tpduBuffer.length);
-    buffer.writeUInt8(npciByte, 0);
-    tpduBuffer.copy(buffer, 1);
-
+  toBuffer(): Buffer {
+    const tpduLen = this.TPDU.length;
+    const buffer = Buffer.alloc(1 + tpduLen);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -103,7 +106,7 @@ export class NPDU implements ServiceMessage {
     // Bit 7   : Address Type (0 = Individual, 1 = Group)
     // Bits 6-4: Hop Count (0..7)
     // Bits 3-0: Length LG (longitud del APDU; TPDU ocupa LG + 1 bytes según 03_02_02 §2.2.4.5 y 03_03_03)
-    const npci = buffer.readUInt8(0);
+    const npci = buffer[0];
     const addressType = ((npci >> 7) & 0x01) as AddressType;
     const hopCount = (npci >> 4) & 0x07;
     const length = npci & 0x0f;

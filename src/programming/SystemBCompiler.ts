@@ -52,6 +52,83 @@ export function encodeGoSecurityFlagByte(mode: GroupObjectSecurityMode): number 
   }
 }
 
+// Precomputed KNX CRC16-CCITT (AUG-CCITT, poly 0x1021) lookup table
+const CRC16_CCITT_TABLE = new Uint16Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i << 8;
+  for (let bit = 0; bit < 8; bit++) {
+    c = (c & 0x8000) !== 0 ? ((c << 1) ^ 0x1021) & 0xffff : (c << 1) & 0xffff;
+  }
+  CRC16_CCITT_TABLE[i] = c;
+}
+
+const SCALAR_SCRATCH = Buffer.alloc(4);
+
+function parseGaToIntFast(ga: string): number {
+  const s = ga.trim();
+  const len = s.length;
+  if (len >= 3 && len <= 11) {
+    let i = 0;
+    let a = 0;
+    let aDigits = 0;
+    while (i < len) {
+      const c = s.charCodeAt(i);
+      if (c === 47) break;
+      if (c < 48 || c > 57) {
+        aDigits = 0;
+        break;
+      }
+      a = a * 10 + (c - 48);
+      aDigits++;
+      i++;
+    }
+    if (aDigits >= 1 && aDigits <= 2 && i < len) {
+      i++;
+      let b = 0;
+      let bDigits = 0;
+      while (i < len) {
+        const c = s.charCodeAt(i);
+        if (c === 47) break;
+        if (c < 48 || c > 57) {
+          bDigits = 0;
+          break;
+        }
+        b = b * 10 + (c - 48);
+        bDigits++;
+        i++;
+      }
+      if (bDigits >= 1) {
+        if (i === len && bDigits <= 4 && a <= 15 && b <= 2047) {
+          return ((a << 11) | b) & 0xffff;
+        }
+        if (i < len && bDigits === 1 && a <= 31 && b <= 7) {
+          i++;
+          let cVal = 0;
+          let cDigits = 0;
+          while (i < len) {
+            const c = s.charCodeAt(i);
+            if (c < 48 || c > 57) {
+              cDigits = 0;
+              break;
+            }
+            cVal = cVal * 10 + (c - 48);
+            cDigits++;
+            i++;
+          }
+          if (cDigits >= 1 && cDigits <= 3 && cVal <= 255) {
+            return ((a << 11) | (b << 8) | cVal) & 0xffff;
+          }
+        }
+      }
+    }
+  }
+  return KNXHelper.GetAddress(s, "/").readUInt16BE(0);
+}
+
+function formatGaFromInt(intVal: number): string {
+  return `${(intVal >>> 11) & 0x1f}/${(intVal >>> 8) & 0x07}/${intVal & 0xff}`;
+}
+
 /**
  * Computes KNX CRC16-CCITT (AUG-CCITT) per 03_05_01 §4.2.27.1.2:
  * Width=16, Polynomial=0x1021, non-direct initial value=0xFFFF (equivalent to direct init=0x1D0F),
@@ -61,14 +138,7 @@ export function encodeGoSecurityFlagByte(mode: GroupObjectSecurityMode): number 
 export function crc16Ccitt(data: Buffer): number {
   let crc = 0x1d0f;
   for (let i = 0; i < data.length; i++) {
-    crc ^= data[i] << 8;
-    for (let bit = 0; bit < 8; bit++) {
-      if ((crc & 0x8000) !== 0) {
-        crc = ((crc << 1) ^ 0x1021) & 0xffff;
-      } else {
-        crc = (crc << 1) & 0xffff;
-      }
-    }
+    crc = ((crc << 8) ^ CRC16_CCITT_TABLE[((crc >>> 8) ^ data[i]) & 0xff]) & 0xffff;
   }
   return crc & 0xffff;
 }
@@ -245,18 +315,38 @@ function normalizeTextEncoding(knxEncoding: string): BufferEncoding {
   return "latin1";
 }
 
-function encodeInteger(value: number, bitLength: number, signed: boolean, isLittleEndian: boolean): Buffer {
-  const byteLen = Math.ceil(bitLength / 8);
-  const buf = Buffer.alloc(byteLen, 0);
+function encodeIntegerInto(
+  buf: Buffer,
+  byteLen: number,
+  value: number,
+  bitLength: number,
+  signed: boolean,
+  isLittleEndian: boolean,
+): void {
   const rounded = Math.trunc(value);
 
   if (bitLength <= 8) {
     const mask = bitLength === 8 ? 0xff : (1 << bitLength) - 1;
     buf[0] = rounded & mask;
-    return buf;
+    return;
   }
 
-  // Use BigInt for lossless 16/24/32/48/64-bit two's complement encoding
+  if (bitLength <= 32 && rounded >= -0x80000000 && rounded <= 0xffffffff) {
+    const mask = bitLength === 32 ? 0xffffffff : (1 << bitLength) - 1;
+    const u = (rounded & mask) >>> 0;
+    if (isLittleEndian && bitLength % 8 === 0) {
+      for (let i = 0; i < byteLen; i++) {
+        buf[i] = (u >>> (i * 8)) & 0xff;
+      }
+    } else {
+      for (let i = 0; i < byteLen; i++) {
+        buf[byteLen - 1 - i] = (u >>> (i * 8)) & 0xff;
+      }
+    }
+    return;
+  }
+
+  // Use BigInt for >32-bit or out-of-int32-range two's complement encoding
   let big = BigInt(rounded);
   if (signed && big < 0n) {
     big = (1n << BigInt(bitLength)) + big;
@@ -273,8 +363,100 @@ function encodeInteger(value: number, bitLength: number, signed: boolean, isLitt
       buf[byteLen - 1 - i] = Number((big >> BigInt(i * 8)) & 0xffn);
     }
   }
+}
 
+function encodeInteger(value: number, bitLength: number, signed: boolean, isLittleEndian: boolean): Buffer {
+  const byteLen = Math.ceil(bitLength / 8);
+  const buf = Buffer.alloc(byteLen, 0);
+  encodeIntegerInto(buf, byteLen, value, bitLength, signed, isLittleEndian);
   return buf;
+}
+
+function patchBitsWithSrcLen(
+  target: Buffer,
+  mask: Buffer,
+  byteOffset: number,
+  bitOffset: number,
+  bitLength: number,
+  encoded: Buffer,
+  encodedLen: number,
+): number {
+  if (bitLength <= 0 || byteOffset < 0) return 0;
+
+  // Fast path: 1-bit parameter
+  if (bitLength === 1) {
+    const dstBitIndex = byteOffset * 8 + bitOffset;
+    if (dstBitIndex >= target.length * 8) return 0;
+    const dstByteIdx = dstBitIndex >> 3;
+    const dstBitMask = 1 << (7 - (dstBitIndex & 7));
+    const bitVal = encodedLen > 0 ? encoded[encodedLen - 1] & 1 : 0;
+    const prev = target[dstByteIdx];
+    if (bitVal) {
+      target[dstByteIdx] = prev | dstBitMask;
+    } else {
+      target[dstByteIdx] = prev & ~dstBitMask;
+    }
+    mask[dstByteIdx] |= dstBitMask;
+    return target[dstByteIdx] !== prev ? 1 : 0;
+  }
+
+  // Fast path: byte-aligned whole bytes
+  if (bitOffset === 0 && bitLength % 8 === 0) {
+    const byteLen = bitLength / 8;
+    if (byteOffset + byteLen > target.length) return 0;
+    let changed = 0;
+    for (let i = 0; i < byteLen; i++) {
+      const nextByte = i < encodedLen ? encoded[i] : 0;
+      if (target[byteOffset + i] !== nextByte) {
+        target[byteOffset + i] = nextByte;
+        changed++;
+      }
+      mask[byteOffset + i] = 0xff;
+    }
+    return changed;
+  }
+
+  // General bit-level packing (MSB-first within bytes per ETS/KNX XML convention, zero heap allocations)
+  const totalBitsTarget = target.length * 8;
+  const startBit = byteOffset * 8 + bitOffset;
+  if (startBit + bitLength > totalBitsTarget) return 0;
+
+  const srcStartBit = encodedLen * 8 - bitLength;
+  let curDstByte = -1;
+  let curDstOrig = 0;
+  let changed = 0;
+
+  for (let b = 0; b < bitLength; b++) {
+    const srcBitIndex = srcStartBit + b;
+    const srcByteIdx = srcBitIndex >> 3;
+    const srcBitInByte = 7 - (srcBitIndex & 7);
+    const bitVal = srcByteIdx >= 0 && srcByteIdx < encodedLen ? (encoded[srcByteIdx] >> srcBitInByte) & 1 : 0;
+
+    const dstBitIndex = startBit + b;
+    const dstByteIdx = dstBitIndex >> 3;
+    const dstBitInByte = 7 - (dstBitIndex & 7);
+    const dstBitMask = 1 << dstBitInByte;
+
+    if (dstByteIdx !== curDstByte) {
+      if (curDstByte !== -1 && target[curDstByte] !== curDstOrig) {
+        changed++;
+      }
+      curDstByte = dstByteIdx;
+      curDstOrig = target[dstByteIdx];
+    }
+
+    if (bitVal) {
+      target[dstByteIdx] |= dstBitMask;
+    } else {
+      target[dstByteIdx] &= ~dstBitMask;
+    }
+    mask[dstByteIdx] |= dstBitMask;
+  }
+
+  if (curDstByte !== -1 && target[curDstByte] !== curDstOrig) {
+    changed++;
+  }
+  return changed;
 }
 
 /**
@@ -290,61 +472,7 @@ export function patchBitsIntoBuffer(
   bitLength: number,
   encoded: Buffer,
 ): number {
-  if (bitLength <= 0 || byteOffset < 0) return 0;
-
-  // Fast path: byte-aligned whole bytes
-  if (bitOffset === 0 && bitLength % 8 === 0) {
-    const byteLen = bitLength / 8;
-    if (byteOffset + byteLen > target.length) return 0;
-    let changed = 0;
-    for (let i = 0; i < byteLen; i++) {
-      const nextByte = i < encoded.length ? encoded[i] : 0;
-      if (target[byteOffset + i] !== nextByte) {
-        target[byteOffset + i] = nextByte;
-        changed++;
-      }
-      mask[byteOffset + i] = 0xff;
-    }
-    return changed;
-  }
-
-  // General bit-level packing (MSB-first within bytes per ETS/KNX XML convention)
-  const totalBitsTarget = target.length * 8;
-  const startBit = byteOffset * 8 + bitOffset;
-  if (startBit + bitLength > totalBitsTarget) return 0;
-
-  const srcStartBit = encoded.length * 8 - bitLength;
-  const touchedBytes = new Set<number>();
-  const beforeBytes = new Map<number, number>();
-
-  for (let b = 0; b < bitLength; b++) {
-    const srcBitIndex = srcStartBit + b;
-    const srcByteIdx = Math.floor(srcBitIndex / 8);
-    const srcBitInByte = 7 - (srcBitIndex % 8);
-    const bitVal = srcByteIdx >= 0 && srcByteIdx < encoded.length ? (encoded[srcByteIdx] >> srcBitInByte) & 1 : 0;
-
-    const dstBitIndex = startBit + b;
-    const dstByteIdx = Math.floor(dstBitIndex / 8);
-    const dstBitInByte = 7 - (dstBitIndex % 8);
-    const dstBitMask = 1 << dstBitInByte;
-
-    if (!beforeBytes.has(dstByteIdx)) {
-      beforeBytes.set(dstByteIdx, target[dstByteIdx]);
-    }
-    if (bitVal) {
-      target[dstByteIdx] |= dstBitMask;
-    } else {
-      target[dstByteIdx] &= ~dstBitMask;
-    }
-    mask[dstByteIdx] |= dstBitMask;
-    touchedBytes.add(dstByteIdx);
-  }
-
-  let changed = 0;
-  for (const idx of touchedBytes) {
-    if (beforeBytes.get(idx) !== target[idx]) changed++;
-  }
-  return changed;
+  return patchBitsWithSrcLen(target, mask, byteOffset, bitOffset, bitLength, encoded, encoded.length);
 }
 
 /**
@@ -358,10 +486,9 @@ export function compileGroupAddressTable(groupAddresses: string[]): {
 } {
   const uniqueByInt = new Map<number, string>();
   for (const ga of groupAddresses) {
-    const buf = KNXHelper.GetAddress(ga, "/");
-    const intVal = buf.readUInt16BE(0);
+    const intVal = parseGaToIntFast(ga);
     if (!uniqueByInt.has(intVal)) {
-      uniqueByInt.set(intVal, KNXHelper.GetAddress(buf, "/") as string);
+      uniqueByInt.set(intVal, formatGaFromInt(intVal));
     }
   }
 
@@ -529,10 +656,9 @@ export function compileLegacyGroupAddressTable(
 } {
   const uniqueByInt = new Map<number, string>();
   for (const ga of groupAddresses) {
-    const buf = KNXHelper.GetAddress(ga, "/");
-    const intVal = buf.readUInt16BE(0);
+    const intVal = parseGaToIntFast(ga);
     if (!uniqueByInt.has(intVal)) {
-      uniqueByInt.set(intVal, KNXHelper.GetAddress(buf, "/") as string);
+      uniqueByInt.set(intVal, formatGaFromInt(intVal));
     }
   }
 
@@ -755,13 +881,7 @@ export function compileCouplerFilterTable(input?: Buffer | string | (string | nu
   }
 
   for (const ga of input) {
-    let addrInt: number;
-    if (typeof ga === "number") {
-      addrInt = ga & 0xffff;
-    } else {
-      const buf = KNXHelper.GetAddress(ga.trim(), "/");
-      addrInt = buf.readUInt16BE(0);
-    }
+    const addrInt = typeof ga === "number" ? ga & 0xffff : parseGaToIntFast(ga);
     const byteIdx = addrInt >> 3;
     if (byteIdx >= 0 && byteIdx < size) {
       out[byteIdx] |= 1 << (addrInt & 7);
@@ -787,9 +907,13 @@ export function compileSecurityObjectImage(
   warnings: string[],
 ): SecurityCommissioningImage | undefined {
   const sec = config.security;
-  const hasExplicitSecureComObj = Array.from(evaluated.activeComObjects.values()).some(
-    (co) => co.security === "auth_only" || co.security === "auth_conf",
-  );
+  let hasExplicitSecureComObj = false;
+  for (const co of evaluated.activeComObjects.values()) {
+    if (co.security === "auth_only" || co.security === "auth_conf") {
+      hasExplicitSecureComObj = true;
+      break;
+    }
+  }
   const shouldCompile =
     sec?.enabled === true ||
     hasExplicitSecureComObj ||
@@ -1045,19 +1169,6 @@ export class SystemBCompiler {
       });
     }
 
-    // Group union members so inactive union slots don't clobber active ones
-    const unions = new Map<string, KnxParameterDef[]>();
-    for (const p of evaluated.allParameters.values()) {
-      if (p.unionId) {
-        let list = unions.get(p.unionId);
-        if (!list) {
-          list = [];
-          unions.set(p.unionId, list);
-        }
-        list.push(p);
-      }
-    }
-
     const writeParam = (param: KnxParameterDef, value: string): void => {
       if (!param.memory) return;
       const segEntry = segmentImages.get(param.memory.codeSegment);
@@ -1067,6 +1178,73 @@ export class SystemBCompiler {
       }
       const paramType = app.parameterTypes.get(param.parameterTypeId);
       if (!paramType) return;
+
+      // Zero-allocation fast path for <= 32-bit scalar parameters
+      const detail = paramType.detail;
+      const isLE = app.options.parameterByteOrder === "LittleEndian";
+      if (detail.kind === "Number" && detail.numberType !== "float" && detail.sizeInBit > 0 && detail.sizeInBit <= 32) {
+        const num = value.trim() === "" ? 0 : Number(value);
+        const safeNum = Number.isFinite(num) ? num : 0;
+        const byteLen = Math.ceil(detail.sizeInBit / 8);
+        encodeIntegerInto(SCALAR_SCRATCH, byteLen, safeNum, detail.sizeInBit, detail.numberType === "signedInt", isLE);
+        segEntry.patchedBytes += patchBitsWithSrcLen(
+          segEntry.image,
+          segEntry.mask,
+          param.memory.offset,
+          param.memory.bitOffset,
+          detail.sizeInBit,
+          SCALAR_SCRATCH,
+          byteLen,
+        );
+        return;
+      }
+      if (detail.kind === "Restriction" && detail.base !== "BinaryValue" && detail.sizeInBit > 0 && detail.sizeInBit <= 32) {
+        const numVal = value.trim() === "" ? 0 : parseInt(value, 10);
+        const byteLen = Math.ceil(detail.sizeInBit / 8);
+        encodeIntegerInto(SCALAR_SCRATCH, byteLen, Number.isFinite(numVal) ? numVal : 0, detail.sizeInBit, false, isLE);
+        segEntry.patchedBytes += patchBitsWithSrcLen(
+          segEntry.image,
+          segEntry.mask,
+          param.memory.offset,
+          param.memory.bitOffset,
+          detail.sizeInBit,
+          SCALAR_SCRATCH,
+          byteLen,
+        );
+        return;
+      }
+      if (detail.kind === "Time" && detail.sizeInBit > 0 && detail.sizeInBit <= 32) {
+        const num = value.trim() === "" ? 0 : Number(value);
+        const byteLen = Math.ceil(detail.sizeInBit / 8);
+        encodeIntegerInto(SCALAR_SCRATCH, byteLen, Number.isFinite(num) ? num : 0, detail.sizeInBit, false, isLE);
+        segEntry.patchedBytes += patchBitsWithSrcLen(
+          segEntry.image,
+          segEntry.mask,
+          param.memory.offset,
+          param.memory.bitOffset,
+          detail.sizeInBit,
+          SCALAR_SCRATCH,
+          byteLen,
+        );
+        return;
+      }
+      if (detail.kind === "Float" && detail.encoding === "DPT 9") {
+        const num = value.trim() === "" ? 0 : Number(value);
+        const word = encodeDpt9Word(Number.isFinite(num) ? num : 0);
+        if (isLE) SCALAR_SCRATCH.writeUInt16LE(word, 0);
+        else SCALAR_SCRATCH.writeUInt16BE(word, 0);
+        segEntry.patchedBytes += patchBitsWithSrcLen(
+          segEntry.image,
+          segEntry.mask,
+          param.memory.offset,
+          param.memory.bitOffset,
+          16,
+          SCALAR_SCRATCH,
+          2,
+        );
+        return;
+      }
+
       const encoded = encodeParameterValue(value, paramType, app.options);
       if (!encoded) return;
 
@@ -1084,21 +1262,102 @@ export class SystemBCompiler {
     const downloadInvisible = (app.options.downloadInvisibleParameters ?? "All").toLowerCase();
     const writeBackgroundDefaults = downloadInvisible !== "none" && downloadInvisible !== "false";
 
+    // Single pass over allParameters to partition union, background, modified-inactive, active, and property params
+    const unions = new Map<string, KnxParameterDef[]>();
+    const bgMemParams: KnxParameterDef[] = [];
+    const modifiedInactiveParams: KnxParameterDef[] = [];
+    const activeMemParams: KnxParameterDef[] = [];
+    const expectedProperties: CompiledSystemBImage["expectedProperties"] = [];
+    const propertyWrites: CompiledPropertyWrite[] = [];
+    const READ_ONLY_CHECK_PIDS = new Set([
+      12 /* PID_MANUFACTURER_ID */, 13 /* PID_PROGRAM_VERSION */, 78 /* PID_HARDWARE_TYPE */,
+    ]);
+
+    for (const param of evaluated.allParameters.values()) {
+      if (param.unionId) {
+        let list = unions.get(param.unionId);
+        if (!list) {
+          list = [];
+          unions.set(param.unionId, list);
+        }
+        list.push(param);
+      }
+
+      const isActive = evaluated.activeParameterIds.has(param.id);
+      const isModified = evaluated.modifiedParameterIds.has(param.id);
+
+      if (param.memory) {
+        if (isActive) {
+          activeMemParams.push(param);
+        } else if (isModified) {
+          modifiedInactiveParams.push(param);
+        } else if (writeBackgroundDefaults && !param.unionId) {
+          bgMemParams.push(param);
+        }
+      }
+
+      if (param.property) {
+        const pt = app.parameterTypes.get(param.parameterTypeId);
+        if (pt) {
+          const val = evaluated.parameterValues.get(param.id) ?? param.defaultValue;
+          const encoded = encodeParameterValue(val, pt, app.options);
+          if (encoded && encoded.buffer.length > 0) {
+            const isReadOnlyHardwareCheck =
+              param.property.objectIndex === 0 && READ_ONLY_CHECK_PIDS.has(param.property.propertyId);
+
+            if (isReadOnlyHardwareCheck) {
+              expectedProperties.push({
+                objectIndex: param.property.objectIndex!,
+                propertyId: param.property.propertyId,
+                expectedValue: encoded.buffer,
+                description: param.name,
+              });
+            } else if (
+              param.access !== "Read" &&
+              (isActive || isModified || managementModel === "PropertyBased")
+            ) {
+              propertyWrites.push({
+                objectIndex: param.property.objectIndex,
+                objectType: param.property.objectType,
+                occurrence: param.property.occurrence,
+                propertyId: param.property.propertyId,
+                offset: param.property.offset,
+                bitOffset: param.property.bitOffset,
+                data: encoded.buffer,
+                bitLength: encoded.bitLength,
+                parameterName: param.name,
+              });
+            } else if (param.property.objectIndex !== undefined && param.access === "Read") {
+              expectedProperties.push({
+                objectIndex: param.property.objectIndex,
+                propertyId: param.property.propertyId,
+                expectedValue: encoded.buffer,
+                description: param.name,
+              });
+            }
+          }
+        }
+      }
+    }
+
     // Pass 1: Background defaults for inactive parameters (matching ETS DownloadInvisibleParameters="Background")
     if (writeBackgroundDefaults) {
-      // Standalone non-union memory parameters
-      for (const param of evaluated.allParameters.values()) {
-        if (!param.memory || param.unionId) continue;
-        if (evaluated.activeParameterIds.has(param.id) || evaluated.modifiedParameterIds.has(param.id)) continue;
+      for (let i = 0; i < bgMemParams.length; i++) {
+        const param = bgMemParams[i];
         const val = evaluated.parameterValues.get(param.id) ?? param.defaultValue;
         writeParam(param, val);
       }
 
       // Inactive unions: write default union member (or first member if none marked DefaultUnionParameter)
       for (const members of unions.values()) {
-        const hasActiveOrModified = members.some(
-          (m) => evaluated.activeParameterIds.has(m.id) || evaluated.modifiedParameterIds.has(m.id),
-        );
+        let hasActiveOrModified = false;
+        for (let i = 0; i < members.length; i++) {
+          const m = members[i];
+          if (evaluated.activeParameterIds.has(m.id) || evaluated.modifiedParameterIds.has(m.id)) {
+            hasActiveOrModified = true;
+            break;
+          }
+        }
         if (hasActiveOrModified) continue;
         const defaultMember = members.find((m) => m.defaultUnionParameter) ?? members[0];
         if (defaultMember) {
@@ -1110,71 +1369,15 @@ export class SystemBCompiler {
 
     // Pass 2: Active and explicitly modified parameters (always take precedence over background defaults!)
     // First apply modified non-active params (e.g. <Assign> or <ParameterCalculation> outputs), then active visible params
-    for (const param of evaluated.allParameters.values()) {
-      if (!param.memory) continue;
-      if (evaluated.modifiedParameterIds.has(param.id) && !evaluated.activeParameterIds.has(param.id)) {
-        const val = evaluated.parameterValues.get(param.id) ?? param.defaultValue;
-        writeParam(param, val);
-      }
-    }
-    for (const param of evaluated.allParameters.values()) {
-      if (!param.memory) continue;
-      if (evaluated.activeParameterIds.has(param.id)) {
-        const val = evaluated.parameterValues.get(param.id) ?? param.defaultValue;
-        writeParam(param, val);
-      }
-    }
-
-    // 2. Extract hardware check properties (read-only) AND writable property-mapped parameters (System 300 / Couplers)
-    const expectedProperties: CompiledSystemBImage["expectedProperties"] = [];
-    const propertyWrites: CompiledPropertyWrite[] = [];
-    const READ_ONLY_CHECK_PIDS = new Set([
-      12 /* PID_MANUFACTURER_ID */, 13 /* PID_PROGRAM_VERSION */, 78 /* PID_HARDWARE_TYPE */,
-    ]);
-
-    for (const param of evaluated.allParameters.values()) {
-      if (!param.property) continue;
-      const pt = app.parameterTypes.get(param.parameterTypeId);
-      if (!pt) continue;
+    for (let i = 0; i < modifiedInactiveParams.length; i++) {
+      const param = modifiedInactiveParams[i];
       const val = evaluated.parameterValues.get(param.id) ?? param.defaultValue;
-      const encoded = encodeParameterValue(val, pt, app.options);
-      if (!encoded || encoded.buffer.length === 0) continue;
-
-      const isReadOnlyHardwareCheck =
-        param.property.objectIndex === 0 && READ_ONLY_CHECK_PIDS.has(param.property.propertyId);
-
-      if (isReadOnlyHardwareCheck) {
-        expectedProperties.push({
-          objectIndex: param.property.objectIndex!,
-          propertyId: param.property.propertyId,
-          expectedValue: encoded.buffer,
-          description: param.name,
-        });
-      } else if (
-        param.access !== "Read" &&
-        (evaluated.activeParameterIds.has(param.id) ||
-          evaluated.modifiedParameterIds.has(param.id) ||
-          managementModel === "PropertyBased")
-      ) {
-        propertyWrites.push({
-          objectIndex: param.property.objectIndex,
-          objectType: param.property.objectType,
-          occurrence: param.property.occurrence,
-          propertyId: param.property.propertyId,
-          offset: param.property.offset,
-          bitOffset: param.property.bitOffset,
-          data: encoded.buffer,
-          bitLength: encoded.bitLength,
-          parameterName: param.name,
-        });
-      } else if (param.property.objectIndex !== undefined && param.access === "Read") {
-        expectedProperties.push({
-          objectIndex: param.property.objectIndex,
-          propertyId: param.property.propertyId,
-          expectedValue: encoded.buffer,
-          description: param.name,
-        });
-      }
+      writeParam(param, val);
+    }
+    for (let i = 0; i < activeMemParams.length; i++) {
+      const param = activeMemParams[i];
+      const val = evaluated.parameterValues.get(param.id) ?? param.defaultValue;
+      writeParam(param, val);
     }
 
     // 3. Compile Group Tables (System B Realisation Type 7 OR Legacy BCU1/BCU2/BIM M112 Realisation Type 1/2)
@@ -1440,7 +1643,7 @@ export class SystemBCompiler {
       if (!skipZeroMask && !prevImg) {
         results.push({
           address: overlapStart,
-          data: Buffer.from(seg.image.subarray(localStart, localStart + localLen)),
+          data: seg.image.subarray(localStart, localStart + localLen),
           userMemory: Boolean(seg.userMemory),
         });
       } else {
@@ -1454,7 +1657,7 @@ export class SystemBCompiler {
         for (const sp of spans) {
           results.push({
             address: segStart + sp.offset,
-            data: Buffer.from(sp.data),
+            data: sp.data,
             userMemory: Boolean(seg.userMemory),
           });
         }
@@ -1510,6 +1713,9 @@ export class SystemBCompiler {
     // Differential delta mode: write ONLY bytes that changed vs `previousImage` (respecting `mask`)
     if (options.previousImage && options.previousImage.length === segment.size) {
       const prev = options.previousImage;
+      if (start === 0 && end === segment.size && segment.image.equals(prev)) {
+        return [];
+      }
       const maxGap = Math.max(0, options.coalesceGapBytes ?? 4);
       const rawDiffs: MemoryWriteSpan[] = [];
       let cursor = start;

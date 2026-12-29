@@ -247,7 +247,7 @@ export class SecureSession {
       throw new Error("Secure session key not established");
     }
 
-    const headerInfo = SecureWrapper.parseHeader(wrapperFrame);
+    const headerInfo = SecureWrapper.parseHeaderView(wrapperFrame);
     if (headerInfo.sessionId !== this._sessionId) {
       throw new Error(
         `SECURE_WRAPPER sessionId mismatch: received 0x${headerInfo.sessionId.toString(16)}, expected 0x${this._sessionId.toString(16)}`,
@@ -259,7 +259,7 @@ export class SecureSession {
       );
     }
 
-    const unwrapped = SecureWrapper.unwrap(wrapperFrame, this.sessionKey);
+    const unwrapped = SecureWrapper.unwrapParsed(wrapperFrame, this.sessionKey, headerInfo);
     this.lastRxSequence = unwrapped.sequenceNumber;
     return unwrapped.innerFrame;
   }

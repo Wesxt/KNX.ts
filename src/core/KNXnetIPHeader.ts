@@ -9,22 +9,20 @@ export class KNXnetIPHeader {
     public totalLength: number
   ) {}
 
-  toBuffer(): Buffer {
-    const buffer = Buffer.alloc(6);
-    buffer.writeUInt8(KNXnetIPHeader.HEADER_SIZE_10, 0);
-    buffer.writeUInt8(KNXnetIPHeader.KNXNETIP_VERSION_10, 1);
-    buffer.writeUInt16BE(this.serviceType, 2);
-    buffer.writeUInt16BE(this.totalLength, 4);
-    return buffer;
+  static writeTo(target: Buffer, offset: number, serviceType: KNXnetIPServiceType, totalLength: number): void {
+    target[offset] = KNXnetIPHeader.HEADER_SIZE_10;
+    target[offset + 1] = KNXnetIPHeader.KNXNETIP_VERSION_10;
+    target.writeUInt16BE(serviceType, offset + 2);
+    target.writeUInt16BE(totalLength, offset + 4);
   }
 
-  static fromBuffer(buffer: Buffer): KNXnetIPHeader {
-    if (buffer.length < 6) {
+  static validateAndRead(buffer: Buffer, offset: number = 0): number {
+    if (buffer.length - offset < 6) {
       throw new Error("Buffer too short for KNXnet/IP Header");
     }
-    const headerSize = buffer.readUInt8(0);
-    const version = buffer.readUInt8(1);
-    
+    const headerSize = buffer[offset];
+    const version = buffer[offset + 1];
+
     if (headerSize !== KNXnetIPHeader.HEADER_SIZE_10) {
       throw new Error(`Invalid Header Size: ${headerSize}`);
     }
@@ -32,9 +30,19 @@ export class KNXnetIPHeader {
       throw new Error(`Invalid Protocol Version: ${version}`);
     }
 
-    const serviceType = buffer.readUInt16BE(2);
-    const totalLength = buffer.readUInt16BE(4);
+    const serviceType = buffer.readUInt16BE(offset + 2);
+    const totalLength = buffer.readUInt16BE(offset + 4);
+    return ((serviceType << 16) | totalLength) >>> 0;
+  }
 
-    return new KNXnetIPHeader(serviceType, totalLength);
+  toBuffer(): Buffer {
+    const buffer = Buffer.alloc(6);
+    KNXnetIPHeader.writeTo(buffer, 0, this.serviceType, this.totalLength);
+    return buffer;
+  }
+
+  static fromBuffer(buffer: Buffer): KNXnetIPHeader {
+    const packed = KNXnetIPHeader.validateAndRead(buffer, 0);
+    return new KNXnetIPHeader((packed >>> 16) as KNXnetIPServiceType, packed & 0xffff);
   }
 }

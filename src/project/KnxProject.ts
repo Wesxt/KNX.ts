@@ -23,6 +23,7 @@ import type {
   GroupObjectLinkSpec,
   GroupObjectPriority,
   KnxApplicationProgram,
+  KnxEnumerationValue,
   KnxExtractedBaggage,
   KnxMaskVersion,
   KnxProdBaggageEntry,
@@ -80,6 +81,7 @@ import {
   KnxArea,
   KnxBaggageContent,
   KnxBaggageFile,
+  KnxBinaryDataEntry,
   KnxBusInterface,
   KnxComObjectInstanceRef,
   KnxCommunicationMatrixEntry,
@@ -104,6 +106,8 @@ import {
   KnxLine,
   KnxManufacturerCatalog,
   KnxMasterData,
+  KnxModuleInstance,
+  KnxParameterInstanceRef,
   KnxProjectArchiveMetadata,
   KnxProjectCreateOptions,
   KnxProjectExportOptions,
@@ -150,6 +154,51 @@ interface GroupAddressRecord {
   rangePathNames: string[];
 }
 
+interface InternalDeviceEntry {
+  device: KnxDeviceInstance;
+  areaAddress?: number;
+  lineAddress?: number;
+}
+
+interface InternalGaEntry {
+  ga: KnxGroupAddress;
+  address3Level: string;
+  addressInt: number;
+}
+
+interface DeviceSpaceIndex {
+  deviceToSpaceIds: Map<string, string[]>;
+  deviceToPath: Map<string, string>;
+}
+
+interface InstallationIndex {
+  allDevices: DeviceLocationRecord[];
+  internalDevices: InternalDeviceEntry[];
+  deviceById: Map<string, DeviceLocationRecord>;
+  deviceByShortId: Map<string, DeviceLocationRecord>;
+  deviceByIa: Map<string, DeviceLocationRecord>;
+  maxDeviceSuffix: number;
+
+  allGas: GroupAddressRecord[];
+  internalGas: InternalGaEntry[];
+  gaById: Map<string, GroupAddressRecord>;
+  gaByShortId: Map<string, GroupAddressRecord>;
+  gaByInt: Map<number, GroupAddressRecord>;
+  gaLookupMap: Map<string, GroupAddressRecord>;
+  rangeMetaById: Map<string, { range: KnxGroupRange; pathIds: string[]; pathNames: string[] }>;
+  maxGaSuffix: number;
+
+  spaceIndex: DeviceSpaceIndex | null;
+  tradeIndex: Map<string, string[]> | null;
+}
+
+const DI_SUFFIX_RE = /(?:^|_)DI-(\d+)$/;
+const GA_SUFFIX_RE = /(?:^|_)GA-(\d+)$/;
+const EMPTY_ARRAY_MAP = new Map<string, string[]>();
+const EMPTY_STRING_MAP = new Map<string, string>();
+const EMPTY_SPACE_INDEX: DeviceSpaceIndex = { deviceToSpaceIds: EMPTY_ARRAY_MAP, deviceToPath: EMPTY_STRING_MAP };
+const ENUM_BY_VALUE_CACHE = new WeakMap<object, Map<string, KnxEnumerationValue>>();
+
 function nowIsoUtc(): string {
   return new Date().toISOString();
 }
@@ -159,8 +208,218 @@ function randomProjectId(): string {
   return `P-${hex}`;
 }
 
-function cloneJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+function cloneParameterInstanceRef(p: KnxParameterInstanceRef): KnxParameterInstanceRef {
+  return p.extraAttrs ? { ...p, extraAttrs: { ...p.extraAttrs } } : { ...p };
+}
+
+function cloneComObjectInstanceRef(co: KnxComObjectInstanceRef): KnxComObjectInstanceRef {
+  return co.extraAttrs
+    ? { ...co, links: [...co.links], extraAttrs: { ...co.extraAttrs } }
+    : { ...co, links: [...co.links] };
+}
+
+function cloneModuleInstance(mi: KnxModuleInstance): KnxModuleInstance {
+  const args = mi.arguments.map((a) => (a.extraAttrs ? { ...a, extraAttrs: { ...a.extraAttrs } } : { ...a }));
+  return mi.extraAttrs
+    ? { ...mi, arguments: args, extraAttrs: { ...mi.extraAttrs } }
+    : { ...mi, arguments: args };
+}
+
+function cloneGoTreeNode(node: KnxGroupObjectTreeNode): KnxGroupObjectTreeNode {
+  const out: KnxGroupObjectTreeNode = {
+    ...node,
+    nodes: node.nodes.map(cloneGoTreeNode),
+  };
+  if (node.groupObjectInstances) out.groupObjectInstances = [...node.groupObjectInstances];
+  if (node.extraAttrs) out.extraAttrs = { ...node.extraAttrs };
+  return out;
+}
+
+function cloneGoTree(tree: KnxGroupObjectTree): KnxGroupObjectTree {
+  const out: KnxGroupObjectTree = {
+    ...tree,
+    nodes: tree.nodes.map(cloneGoTreeNode),
+  };
+  if (tree.groupObjectInstances) out.groupObjectInstances = [...tree.groupObjectInstances];
+  if (tree.extraAttrs) out.extraAttrs = { ...tree.extraAttrs };
+  return out;
+}
+
+function cloneBusInterface(bi: KnxBusInterface): KnxBusInterface {
+  const connectors = bi.connectors.map((c) => (c.extraAttrs ? { ...c, extraAttrs: { ...c.extraAttrs } } : { ...c }));
+  return bi.extraAttrs
+    ? { ...bi, connectors, extraAttrs: { ...bi.extraAttrs } }
+    : { ...bi, connectors };
+}
+
+function cloneBinaryDataEntry(bd: KnxBinaryDataEntry): KnxBinaryDataEntry {
+  return bd.extraAttrs ? { ...bd, extraAttrs: { ...bd.extraAttrs } } : { ...bd };
+}
+
+function cloneGroupAddress(ga: KnxGroupAddress): KnxGroupAddress {
+  return ga.extraAttrs ? { ...ga, extraAttrs: { ...ga.extraAttrs } } : { ...ga };
+}
+
+function cloneGroupRange(gr: KnxGroupRange): KnxGroupRange {
+  const out: KnxGroupRange = {
+    ...gr,
+    groupRanges: gr.groupRanges.map(cloneGroupRange),
+    groupAddresses: gr.groupAddresses.map(cloneGroupAddress),
+  };
+  if (gr.extraAttrs) out.extraAttrs = { ...gr.extraAttrs };
+  return out;
+}
+
+function cloneDeviceInstance(
+  dev: KnxDeviceInstance,
+  includeBinaryBlobs: boolean = true,
+  includeRawXml: boolean = true,
+): KnxDeviceInstance {
+  const out: KnxDeviceInstance = {
+    ...dev,
+    parameterInstanceRefs: dev.parameterInstanceRefs.map(cloneParameterInstanceRef),
+    comObjectInstanceRefs: dev.comObjectInstanceRefs.map(cloneComObjectInstanceRef),
+    moduleInstances: dev.moduleInstances.map(cloneModuleInstance),
+    additionalAddresses: dev.additionalAddresses.map((a) =>
+      a.extraAttrs ? { ...a, extraAttrs: { ...a.extraAttrs } } : { ...a },
+    ),
+    busInterfaces: dev.busInterfaces.map(cloneBusInterface),
+    binaryData: includeBinaryBlobs ? dev.binaryData.map(cloneBinaryDataEntry) : [],
+  };
+  if (!includeBinaryBlobs) {
+    delete out.loadedImage;
+    delete out.checkSums;
+  }
+  if (!includeRawXml) {
+    delete out.rawExtraChildren;
+  } else if (dev.rawExtraChildren) {
+    out.rawExtraChildren = [...dev.rawExtraChildren];
+  }
+  if (dev.groupObjectTree) out.groupObjectTree = cloneGoTree(dev.groupObjectTree);
+  if (dev.ipConfig) {
+    out.ipConfig = dev.ipConfig.extraAttrs
+      ? { ...dev.ipConfig, extraAttrs: { ...dev.ipConfig.extraAttrs } }
+      : { ...dev.ipConfig };
+  }
+  if (dev.security) {
+    out.security = dev.security.extraAttrs
+      ? { ...dev.security, extraAttrs: { ...dev.security.extraAttrs } }
+      : { ...dev.security };
+  }
+  if (dev.extraAttrs) out.extraAttrs = { ...dev.extraAttrs };
+  return out;
+}
+
+function cloneSegment(seg: KnxSegment, includeBinaryBlobs: boolean = true, includeRawXml: boolean = true): KnxSegment {
+  const out: KnxSegment = {
+    ...seg,
+    devices: seg.devices.map((d) => cloneDeviceInstance(d, includeBinaryBlobs, includeRawXml)),
+  };
+  if (!includeRawXml) delete out.rawExtraChildren;
+  else if (seg.rawExtraChildren) out.rawExtraChildren = [...seg.rawExtraChildren];
+  if (seg.extraAttrs) out.extraAttrs = { ...seg.extraAttrs };
+  return out;
+}
+
+function cloneLine(line: KnxLine, includeBinaryBlobs: boolean = true, includeRawXml: boolean = true): KnxLine {
+  const out: KnxLine = {
+    ...line,
+    devices: line.devices.map((d) => cloneDeviceInstance(d, includeBinaryBlobs, includeRawXml)),
+    segments: line.segments.map((s) => cloneSegment(s, includeBinaryBlobs, includeRawXml)),
+    additionalGroupAddresses: [...line.additionalGroupAddresses],
+  };
+  if (!includeRawXml) delete out.rawExtraChildren;
+  else if (line.rawExtraChildren) out.rawExtraChildren = [...line.rawExtraChildren];
+  if (line.extraAttrs) out.extraAttrs = { ...line.extraAttrs };
+  return out;
+}
+
+function cloneArea(area: KnxArea, includeBinaryBlobs: boolean = true, includeRawXml: boolean = true): KnxArea {
+  const out: KnxArea = {
+    ...area,
+    lines: area.lines.map((l) => cloneLine(l, includeBinaryBlobs, includeRawXml)),
+  };
+  if (!includeRawXml) delete out.rawExtraChildren;
+  else if (area.rawExtraChildren) out.rawExtraChildren = [...area.rawExtraChildren];
+  if (area.extraAttrs) out.extraAttrs = { ...area.extraAttrs };
+  return out;
+}
+
+function cloneFunction(fn: KnxFunction, includeRawXml: boolean = true): KnxFunction {
+  const out: KnxFunction = {
+    ...fn,
+    groupAddressRefs: fn.groupAddressRefs.map((r) =>
+      r.extraAttrs ? { ...r, extraAttrs: { ...r.extraAttrs } } : { ...r },
+    ),
+  };
+  if (!includeRawXml) delete out.rawExtraChildren;
+  else if (fn.rawExtraChildren) out.rawExtraChildren = [...fn.rawExtraChildren];
+  if (fn.extraAttrs) out.extraAttrs = { ...fn.extraAttrs };
+  return out;
+}
+
+function cloneSpace(sp: KnxSpace, includeRawXml: boolean = true): KnxSpace {
+  const out: KnxSpace = {
+    ...sp,
+    deviceInstanceRefs: [...sp.deviceInstanceRefs],
+    functions: sp.functions.map((f) => cloneFunction(f, includeRawXml)),
+    spaces: sp.spaces.map((c) => cloneSpace(c, includeRawXml)),
+  };
+  if (!includeRawXml) delete out.rawExtraChildren;
+  else if (sp.rawExtraChildren) out.rawExtraChildren = [...sp.rawExtraChildren];
+  if (sp.extraAttrs) out.extraAttrs = { ...sp.extraAttrs };
+  return out;
+}
+
+function cloneTrade(tr: KnxTrade, includeRawXml: boolean = true): KnxTrade {
+  const out: KnxTrade = {
+    ...tr,
+    deviceInstanceRefs: [...tr.deviceInstanceRefs],
+    trades: tr.trades.map((c) => cloneTrade(c, includeRawXml)),
+  };
+  if (!includeRawXml) delete out.rawExtraChildren;
+  else if (tr.rawExtraChildren) out.rawExtraChildren = [...tr.rawExtraChildren];
+  if (tr.extraAttrs) out.extraAttrs = { ...tr.extraAttrs };
+  return out;
+}
+
+function cloneInstallation(
+  inst: KnxInstallation,
+  includeBinaryBlobs: boolean = true,
+  includeRawXml: boolean = true,
+): KnxInstallation {
+  const topology: KnxInstallation["topology"] = {
+    areas: inst.topology.areas.map((a) => cloneArea(a, includeBinaryBlobs, includeRawXml)),
+    unassignedDevices: inst.topology.unassignedDevices.map((d) =>
+      cloneDeviceInstance(d, includeBinaryBlobs, includeRawXml),
+    ),
+  };
+  if (includeRawXml && inst.topology.rawExtraChildren) {
+    topology.rawExtraChildren = [...inst.topology.rawExtraChildren];
+  }
+  const out: KnxInstallation = {
+    ...inst,
+    topology,
+    locations: inst.locations.map((s) => cloneSpace(s, includeRawXml)),
+    groupRanges: inst.groupRanges.map(cloneGroupRange),
+    trades: inst.trades.map((t) => cloneTrade(t, includeRawXml)),
+  };
+  if (!includeRawXml) delete out.rawExtraSections;
+  else if (inst.rawExtraSections) out.rawExtraSections = [...inst.rawExtraSections];
+  if (inst.extraAttrs) out.extraAttrs = { ...inst.extraAttrs };
+  return out;
+}
+
+function cloneProjectInfo(info: KnxProjectInfo): KnxProjectInfo {
+  return info.extraAttrs ? { ...info, extraAttrs: { ...info.extraAttrs } } : { ...info };
+}
+
+function cloneHistoryEntry(h: KnxProjectHistoryEntry): KnxProjectHistoryEntry {
+  return h.extraAttrs ? { ...h, extraAttrs: { ...h.extraAttrs } } : { ...h };
+}
+
+function cloneUserFile(u: KnxProjectUserFile): KnxProjectUserFile {
+  return u.extraAttrs ? { ...u, extraAttrs: { ...u.extraAttrs } } : { ...u };
 }
 
 function stripInstallationPrefix(projectId: string, installationId: string, fullId: string): string {
@@ -268,6 +527,7 @@ export class KnxProject {
     string,
     { manufacturerId: string; hardware: KnxProjectHardwareEntry; h2p: KnxProjectHardware2Program }
   >();
+  private instIndexCache = new Map<string, InstallationIndex>();
 
   private constructor(init: {
     metadata: KnxProjectArchiveMetadata;
@@ -619,17 +879,20 @@ export class KnxProject {
    * Restores a `KnxProject` from a JSON snapshot previously created via `toJSON()` / `getSnapshot()`.
    */
   public static fromJSON(json: SerializedKnxProject | string): KnxProject {
-    const parsed: SerializedKnxProject = typeof json === "string" ? JSON.parse(json) : json;
+    const isFromString = typeof json === "string";
+    const parsed: SerializedKnxProject = isFromString ? JSON.parse(json) : json;
     if (!parsed || parsed.schemaVersion !== 1 || !parsed.projectInfo || !Array.isArray(parsed.installations)) {
       throw new Error("Invalid SerializedKnxProject: expected schemaVersion === 1 with projectInfo and installations");
     }
     const catalogs = new Map<string, KnxManufacturerCatalog>();
     if (parsed.catalogs) {
       for (const [k, v] of Object.entries(parsed.catalogs)) {
-        catalogs.set(k, cloneJson(v));
+        catalogs.set(k, isFromString ? v : structuredClone(v));
       }
     }
-    const installations = cloneJson(parsed.installations);
+    const installations = isFromString
+      ? parsed.installations
+      : parsed.installations.map((inst) => cloneInstallation(inst, true, true));
     // Normalize optional arrays for backwards-compatibility with older JSON snapshots
     const normalizeDev = (d: KnxDeviceInstance) => {
       if (!Array.isArray(d.busInterfaces)) d.busInterfaces = [];
@@ -649,13 +912,20 @@ export class KnxProject {
       for (const d of inst.topology.unassignedDevices) normalizeDev(d);
     }
     return new KnxProject({
-      metadata: { ...cloneJson(parsed.metadata), isModified: true },
-      projectInfo: cloneJson(parsed.projectInfo),
-      historyEntries: cloneJson(parsed.historyEntries ?? []),
-      userFiles: cloneJson(parsed.userFiles ?? []),
+      metadata: {
+        ...(isFromString ? parsed.metadata : structuredClone(parsed.metadata)),
+        isModified: true,
+      },
+      projectInfo: isFromString ? parsed.projectInfo : cloneProjectInfo(parsed.projectInfo),
+      historyEntries: isFromString
+        ? (parsed.historyEntries ?? [])
+        : (parsed.historyEntries ?? []).map(cloneHistoryEntry),
+      userFiles: isFromString ? (parsed.userFiles ?? []) : (parsed.userFiles ?? []).map(cloneUserFile),
       projectRawExtraChildren: [],
       masterData: parsed.masterData
-        ? cloneJson(parsed.masterData)
+        ? isFromString
+          ? parsed.masterData
+          : structuredClone(parsed.masterData)
         : buildDefaultMasterData(parsed.metadata?.schemaVersion ?? 20),
       catalogs,
       installations,
@@ -663,12 +933,94 @@ export class KnxProject {
   }
 
   // ============================================================================
-  // Internal helpers
+  // Internal helpers & Non-Cloning Internal Accessors
   // ============================================================================
 
-  private markModified(): void {
+  /** @internal */
+  public getInstallationRefInternal(installationId?: string): KnxInstallation | undefined {
+    if (!installationId) return this.installations[0];
+    return this.installations.find((i) => i.installationId === installationId);
+  }
+
+  /** @internal */
+  public getDeviceRecordInternal(
+    idOrIa: string,
+    installationId?: string,
+  ): { device: KnxDeviceInstance; areaAddress?: number; lineAddress?: number; installationId: string } | undefined {
+    const rec = this.findDeviceRecord(idOrIa, installationId);
+    if (!rec) return undefined;
+    return {
+      device: rec.device,
+      areaAddress: rec.area?.address,
+      lineAddress: rec.line?.address,
+      installationId: rec.installation.installationId,
+    };
+  }
+
+  /** @internal */
+  public getGroupAddressRecordInternal(
+    idOrAddr: string | number,
+    installationId?: string,
+  ): { ga: KnxGroupAddress; address3Level: string; addressInt: number } | undefined {
+    const rec = this.findGroupAddressRecord(idOrAddr, installationId);
+    if (!rec) return undefined;
+    return {
+      ga: rec.ga,
+      address3Level: formatGroupAddressByStyle(rec.ga.address, "ThreeLevel"),
+      addressInt: rec.ga.address,
+    };
+  }
+
+  /** @internal */
+  public getAllGroupAddressesInternal(
+    installationId?: string,
+  ): ReadonlyArray<{ ga: KnxGroupAddress; address3Level: string; addressInt: number }> {
+    if (installationId) {
+      return this.getInstIndex(this.getInst(installationId)).internalGas;
+    }
+    if (this.installations.length === 1) {
+      return this.getInstIndex(this.installations[0]).internalGas;
+    }
+    const out: InternalGaEntry[] = [];
+    for (const inst of this.installations) {
+      out.push(...this.getInstIndex(inst).internalGas);
+    }
+    return out;
+  }
+
+  /** @internal */
+  public getAllDevicesInternal(
+    installationId?: string,
+  ): ReadonlyArray<{ device: KnxDeviceInstance; areaAddress?: number; lineAddress?: number }> {
+    if (installationId) {
+      return this.getInstIndex(this.getInst(installationId)).internalDevices;
+    }
+    if (this.installations.length === 1) {
+      return this.getInstIndex(this.installations[0]).internalDevices;
+    }
+    const out: InternalDeviceEntry[] = [];
+    for (const inst of this.installations) {
+      out.push(...this.getInstIndex(inst).internalDevices);
+    }
+    return out;
+  }
+
+  /** @internal */
+  public getProjectStyleInternal(): KnxProjectInfo["groupAddressStyle"] {
+    return this.projectInfo.groupAddressStyle;
+  }
+
+  /** @internal */
+  public getProjectNameInternal(): string {
+    return this.projectInfo.name;
+  }
+
+  private markModified(keepInstIndexes: boolean = false): void {
     this.metadata.isModified = true;
     this.projectInfo.lastModified = nowIsoUtc();
+    if (!keepInstIndexes) {
+      this.instIndexCache.clear();
+    }
   }
 
   private allocatePuid(): number {
@@ -698,25 +1050,136 @@ export class KnxProject {
     return found;
   }
 
-  private iterAllDevices(installationId?: string): DeviceLocationRecord[] {
-    const out: DeviceLocationRecord[] = [];
-    const insts = installationId ? [this.getInst(installationId)] : this.installations;
-    for (const inst of insts) {
-      for (const area of inst.topology.areas) {
-        for (const line of area.lines) {
-          for (const dev of line.devices) {
-            out.push({ device: dev, installation: inst, area, line, unassigned: false });
-          }
-          for (const seg of line.segments) {
-            for (const dev of seg.devices) {
-              out.push({ device: dev, installation: inst, area, line, segment: seg, unassigned: false });
-            }
+  private getInstIndex(inst: KnxInstallation): InstallationIndex {
+    let idx = this.instIndexCache.get(inst.installationId);
+    if (idx) return idx;
+
+    const allDevices: DeviceLocationRecord[] = [];
+    const internalDevices: InternalDeviceEntry[] = [];
+    const deviceById = new Map<string, DeviceLocationRecord>();
+    const deviceByShortId = new Map<string, DeviceLocationRecord>();
+    const deviceByIa = new Map<string, DeviceLocationRecord>();
+    let maxDeviceSuffix = 0;
+
+    const recordDev = (
+      dev: KnxDeviceInstance,
+      area: KnxArea | undefined,
+      line: KnxLine | undefined,
+      segment: KnxSegment | undefined,
+      unassigned: boolean,
+    ) => {
+      const rec: DeviceLocationRecord = { device: dev, installation: inst, area, line, segment, unassigned };
+      allDevices.push(rec);
+      internalDevices.push({ device: dev, areaAddress: area?.address, lineAddress: line?.address });
+      deviceById.set(dev.id, rec);
+      const shortId = stripInstallationPrefix(this.projectInfo.id, inst.installationId, dev.id);
+      if (!deviceByShortId.has(shortId)) deviceByShortId.set(shortId, rec);
+      if (!unassigned && area && line && dev.address !== undefined) {
+        const ia = `${area.address}.${line.address}.${dev.address}`;
+        if (!deviceByIa.has(ia)) deviceByIa.set(ia, rec);
+      }
+      const m = DI_SUFFIX_RE.exec(dev.id);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (n > maxDeviceSuffix) maxDeviceSuffix = n;
+      }
+    };
+
+    for (const area of inst.topology.areas) {
+      for (const line of area.lines) {
+        for (const dev of line.devices) {
+          recordDev(dev, area, line, undefined, false);
+        }
+        for (const seg of line.segments) {
+          for (const dev of seg.devices) {
+            recordDev(dev, area, line, seg, false);
           }
         }
       }
-      for (const dev of inst.topology.unassignedDevices) {
-        out.push({ device: dev, installation: inst, unassigned: true });
+    }
+    for (const dev of inst.topology.unassignedDevices) {
+      recordDev(dev, undefined, undefined, undefined, true);
+    }
+
+    const allGas: GroupAddressRecord[] = [];
+    const internalGas: InternalGaEntry[] = [];
+    const gaById = new Map<string, GroupAddressRecord>();
+    const gaByShortId = new Map<string, GroupAddressRecord>();
+    const gaByInt = new Map<number, GroupAddressRecord>();
+    const gaLookupMap = new Map<string, GroupAddressRecord>();
+    const rangeMetaById = new Map<string, { range: KnxGroupRange; pathIds: string[]; pathNames: string[] }>();
+    let maxGaSuffix = 0;
+
+    const walkGr = (gr: KnxGroupRange, pathIds: string[], pathNames: string[]) => {
+      const nextIds = [...pathIds, gr.id];
+      const nextNames = [...pathNames, gr.name];
+      rangeMetaById.set(gr.id, { range: gr, pathIds: nextIds, pathNames: nextNames });
+      for (const ga of gr.groupAddresses) {
+        const rec: GroupAddressRecord = {
+          ga,
+          installation: inst,
+          parentRange: gr,
+          rangePathIds: nextIds,
+          rangePathNames: nextNames,
+        };
+        allGas.push(rec);
+        internalGas.push({
+          ga,
+          address3Level: formatGroupAddressByStyle(ga.address, "ThreeLevel"),
+          addressInt: ga.address,
+        });
+        gaById.set(ga.id, rec);
+        const shortId = stripInstallationPrefix(this.projectInfo.id, inst.installationId, ga.id);
+        if (!gaByShortId.has(shortId)) gaByShortId.set(shortId, rec);
+        if (!gaByInt.has(ga.address)) gaByInt.set(ga.address, rec);
+        gaLookupMap.set(ga.id, rec);
+        gaLookupMap.set(shortId, rec);
+        const m = GA_SUFFIX_RE.exec(ga.id);
+        if (m) {
+          const n = parseInt(m[1], 10);
+          if (n > maxGaSuffix) maxGaSuffix = n;
+        }
       }
+      for (const sub of gr.groupRanges) {
+        walkGr(sub, nextIds, nextNames);
+      }
+    };
+    for (const gr of inst.groupRanges) {
+      walkGr(gr, [], []);
+    }
+
+    idx = {
+      allDevices,
+      internalDevices,
+      deviceById,
+      deviceByShortId,
+      deviceByIa,
+      maxDeviceSuffix,
+      allGas,
+      internalGas,
+      gaById,
+      gaByShortId,
+      gaByInt,
+      gaLookupMap,
+      rangeMetaById,
+      maxGaSuffix,
+      spaceIndex: null,
+      tradeIndex: null,
+    };
+    this.instIndexCache.set(inst.installationId, idx);
+    return idx;
+  }
+
+  private iterAllDevices(installationId?: string): ReadonlyArray<DeviceLocationRecord> {
+    if (installationId) {
+      return this.getInstIndex(this.getInst(installationId)).allDevices;
+    }
+    if (this.installations.length === 1) {
+      return this.getInstIndex(this.installations[0]).allDevices;
+    }
+    const out: DeviceLocationRecord[] = [];
+    for (const inst of this.installations) {
+      out.push(...this.getInstIndex(inst).allDevices);
     }
     return out;
   }
@@ -728,16 +1191,15 @@ export class KnxProject {
 
   private findDeviceRecord(idOrIa: string, installationId?: string): DeviceLocationRecord | undefined {
     const key = idOrIa.trim();
-    const all = this.iterAllDevices(installationId);
-    for (const rec of all) {
-      if (rec.device.id === key) return rec;
-      const ia = this.computeIndividualAddress(rec);
-      if (ia && ia === key) return rec;
+    const insts = installationId ? [this.getInst(installationId)] : this.installations;
+    for (const inst of insts) {
+      const idx = this.getInstIndex(inst);
+      const hit = idx.deviceById.get(key) ?? idx.deviceByIa.get(key);
+      if (hit) return hit;
     }
-    // Also allow short ID like "DI-168"
-    for (const rec of all) {
-      const shortId = stripInstallationPrefix(this.projectInfo.id, rec.installation.installationId, rec.device.id);
-      if (shortId === key) return rec;
+    for (const inst of insts) {
+      const hit = this.getInstIndex(inst).deviceByShortId.get(key);
+      if (hit) return hit;
     }
     return undefined;
   }
@@ -748,61 +1210,56 @@ export class KnxProject {
     return rec;
   }
 
-  private iterAllGroupAddresses(installationId?: string): GroupAddressRecord[] {
+  private iterAllGroupAddresses(installationId?: string): ReadonlyArray<GroupAddressRecord> {
+    if (installationId) {
+      return this.getInstIndex(this.getInst(installationId)).allGas;
+    }
+    if (this.installations.length === 1) {
+      return this.getInstIndex(this.installations[0]).allGas;
+    }
     const out: GroupAddressRecord[] = [];
-    const insts = installationId ? [this.getInst(installationId)] : this.installations;
-    const walk = (inst: KnxInstallation, gr: KnxGroupRange, pathIds: string[], pathNames: string[]) => {
-      const nextIds = [...pathIds, gr.id];
-      const nextNames = [...pathNames, gr.name];
-      for (const ga of gr.groupAddresses) {
-        out.push({ ga, installation: inst, parentRange: gr, rangePathIds: nextIds, rangePathNames: nextNames });
-      }
-      for (const sub of gr.groupRanges) {
-        walk(inst, sub, nextIds, nextNames);
-      }
-    };
-    for (const inst of insts) {
-      for (const gr of inst.groupRanges) {
-        walk(inst, gr, [], []);
-      }
+    for (const inst of this.installations) {
+      out.push(...this.getInstIndex(inst).allGas);
     }
     return out;
   }
 
   private buildGaLookupMap(inst: KnxInstallation): Map<string, GroupAddressRecord> {
-    const map = new Map<string, GroupAddressRecord>();
-    for (const rec of this.iterAllGroupAddresses(inst.installationId)) {
-      map.set(rec.ga.id, rec);
-      const shortId = stripInstallationPrefix(this.projectInfo.id, inst.installationId, rec.ga.id);
-      map.set(shortId, rec);
-    }
-    return map;
+    return this.getInstIndex(inst).gaLookupMap;
   }
 
   private findGroupAddressRecord(idOrAddr: string | number, installationId?: string): GroupAddressRecord | undefined {
-    const all = this.iterAllGroupAddresses(installationId);
+    const insts = installationId ? [this.getInst(installationId)] : this.installations;
     if (typeof idOrAddr === "number") {
-      return all.find((r) => r.ga.address === idOrAddr);
+      for (const inst of insts) {
+        const hit = this.getInstIndex(inst).gaByInt.get(idOrAddr);
+        if (hit) return hit;
+      }
+      return undefined;
     }
     const key = idOrAddr.trim();
     // 1. Exact ID or short ID match
-    for (const r of all) {
-      if (r.ga.id === key) return r;
-      if (stripInstallationPrefix(this.projectInfo.id, r.installation.installationId, r.ga.id) === key) return r;
+    for (const inst of insts) {
+      const idx = this.getInstIndex(inst);
+      const hit = idx.gaById.get(key) ?? idx.gaByShortId.get(key);
+      if (hit) return hit;
     }
     // 2. Group Address numeric or slash notation match
     try {
       const addrInt = parseGroupAddressToInt(key);
-      return all.find((r) => r.ga.address === addrInt);
+      for (const inst of insts) {
+        const hit = this.getInstIndex(inst).gaByInt.get(addrInt);
+        if (hit) return hit;
+      }
+      return undefined;
     } catch {
       return undefined;
     }
   }
 
-  private buildDeviceSpaceIndex(inst: KnxInstallation): {
-    deviceToSpaceIds: Map<string, string[]>;
-    deviceToPath: Map<string, string>;
-  } {
+  private buildDeviceSpaceIndex(inst: KnxInstallation): DeviceSpaceIndex {
+    const idx = this.getInstIndex(inst);
+    if (idx.spaceIndex) return idx.spaceIndex;
     const deviceToSpaceIds = new Map<string, string[]>();
     const deviceToPath = new Map<string, string>();
     const walk = (sp: KnxSpace, trail: string[]) => {
@@ -822,10 +1279,13 @@ export class KnxProject {
       }
     };
     for (const root of inst.locations) walk(root, []);
-    return { deviceToSpaceIds, deviceToPath };
+    idx.spaceIndex = { deviceToSpaceIds, deviceToPath };
+    return idx.spaceIndex;
   }
 
   private buildDeviceTradeIndex(inst: KnxInstallation): Map<string, string[]> {
+    const idx = this.getInstIndex(inst);
+    if (idx.tradeIndex) return idx.tradeIndex;
     const map = new Map<string, string[]>();
     const walk = (tr: KnxTrade) => {
       for (const refId of tr.deviceInstanceRefs) {
@@ -839,6 +1299,7 @@ export class KnxProject {
       for (const sub of tr.trades) walk(sub);
     };
     for (const root of inst.trades) walk(root);
+    idx.tradeIndex = map;
     return map;
   }
 
@@ -1020,28 +1481,28 @@ export class KnxProject {
   }
 
   public getProjectInfo(): KnxProjectInfo {
-    return cloneJson(this.projectInfo);
+    return cloneProjectInfo(this.projectInfo);
   }
 
   public getMasterData(): KnxMasterData {
-    return cloneJson(this.masterData);
+    return structuredClone(this.masterData);
   }
 
   public getCatalogs(): KnxManufacturerCatalog[] {
-    return Array.from(this.catalogs.values()).map((c) => cloneJson(c));
+    return Array.from(this.catalogs.values()).map((c) => structuredClone(c));
   }
 
   public getCatalog(manufacturerId: string): KnxManufacturerCatalog | undefined {
     const cat = this.catalogs.get(manufacturerId.toUpperCase());
-    return cat ? cloneJson(cat) : undefined;
+    return cat ? structuredClone(cat) : undefined;
   }
 
   public getInstallations(): KnxInstallation[] {
-    return cloneJson(this.installations);
+    return this.installations.map((inst) => cloneInstallation(inst, true, true));
   }
 
   public getInstallation(installationId?: string): KnxInstallation {
-    return cloneJson(this.getInst(installationId));
+    return cloneInstallation(this.getInst(installationId), true, true);
   }
 
   /**
@@ -1252,62 +1713,18 @@ export class KnxProject {
    * By default omits heavy base64 `loadedImage`/`checkSums` blobs and raw XML extras to keep web API payloads fast.
    */
   public getSnapshot(options: KnxProjectSnapshotOptions = {}): SerializedKnxProject {
-    const installations = cloneJson(this.installations);
-    if (!options.includeBinaryBlobs || !options.includeRawXml) {
-      const cleanDev = (dev: KnxDeviceInstance) => {
-        if (!options.includeBinaryBlobs) {
-          delete dev.loadedImage;
-          delete dev.checkSums;
-          dev.binaryData = [];
-        }
-        if (!options.includeRawXml) {
-          delete dev.rawExtraChildren;
-        }
-      };
-      const cleanSpaces = (list: KnxSpace[]) => {
-        for (const sp of list) {
-          if (!options.includeRawXml) delete sp.rawExtraChildren;
-          for (const fn of sp.functions) {
-            if (!options.includeRawXml) delete fn.rawExtraChildren;
-          }
-          cleanSpaces(sp.spaces);
-        }
-      };
-      const cleanTrades = (list: KnxTrade[]) => {
-        for (const tr of list) {
-          if (!options.includeRawXml) delete tr.rawExtraChildren;
-          cleanTrades(tr.trades);
-        }
-      };
-
-      for (const inst of installations) {
-        if (!options.includeRawXml) {
-          delete inst.rawExtraSections;
-          delete inst.topology.rawExtraChildren;
-        }
-        for (const area of inst.topology.areas) {
-          if (!options.includeRawXml) delete area.rawExtraChildren;
-          for (const line of area.lines) {
-            if (!options.includeRawXml) delete line.rawExtraChildren;
-            for (const dev of line.devices) cleanDev(dev);
-            for (const seg of line.segments) {
-              if (!options.includeRawXml) delete seg.rawExtraChildren;
-              for (const dev of seg.devices) cleanDev(dev);
-            }
-          }
-        }
-        for (const dev of inst.topology.unassignedDevices) cleanDev(dev);
-        cleanSpaces(inst.locations);
-        cleanTrades(inst.trades);
-      }
-    }
+    const includeBinaryBlobs = Boolean(options.includeBinaryBlobs);
+    const includeRawXml = Boolean(options.includeRawXml);
+    const installations = this.installations.map((inst) =>
+      cloneInstallation(inst, includeBinaryBlobs, includeRawXml),
+    );
 
     const result: SerializedKnxProject = {
       schemaVersion: 1,
       metadata: this.getMetadata(),
       projectInfo: this.getProjectInfo(),
-      historyEntries: cloneJson(this.historyEntries),
-      userFiles: cloneJson(this.userFiles),
+      historyEntries: this.historyEntries.map(cloneHistoryEntry),
+      userFiles: this.userFiles.map(cloneUserFile),
       installations,
       stats: this.getStats(),
     };
@@ -1317,7 +1734,7 @@ export class KnxProject {
     if (options.includeCatalogs) {
       result.catalogs = {};
       for (const [k, v] of this.catalogs.entries()) {
-        result.catalogs[k] = cloneJson(v);
+        result.catalogs[k] = structuredClone(v);
       }
     }
     return result;
@@ -1330,7 +1747,7 @@ export class KnxProject {
   // ---- Topology queries ----
 
   public getAreas(installationId?: string): KnxArea[] {
-    return cloneJson(this.getInst(installationId).topology.areas);
+    return this.getInst(installationId).topology.areas.map((a) => cloneArea(a, true, true));
   }
 
   public getArea(idOrAddress: string | number, installationId?: string): KnxArea | undefined {
@@ -1344,7 +1761,7 @@ export class KnxProject {
               stripInstallationPrefix(this.projectInfo.id, inst.installationId, a.id) === idOrAddress ||
               String(a.address) === idOrAddress,
           );
-    return area ? cloneJson(area) : undefined;
+    return area ? cloneArea(area, true, true) : undefined;
   }
 
   public getLines(installationId?: string): {
@@ -1371,7 +1788,7 @@ export class KnxProject {
           areaId: area.id,
           areaAddress: area.address,
           areaName: area.name,
-          line: cloneJson(line),
+          line: cloneLine(line, true, true),
           mediumTypeName: this.masterData.mediumTypes[line.mediumTypeRefId]?.name ?? line.mediumTypeRefId,
           deviceCount: line.devices.length + segDevs,
         });
@@ -1382,7 +1799,7 @@ export class KnxProject {
 
   public getLine(idOrCoords: string | { area: number; line: number }, installationId?: string): KnxLine | undefined {
     try {
-      return cloneJson(this.resolveLineTarget(idOrCoords, installationId).line);
+      return cloneLine(this.resolveLineTarget(idOrCoords, installationId).line, true, true);
     } catch {
       return undefined;
     }
@@ -1459,7 +1876,7 @@ export class KnxProject {
 
   public getDevice(idOrIndividualAddress: string, installationId?: string): KnxDeviceInstance | undefined {
     const rec = this.findDeviceRecord(idOrIndividualAddress, installationId);
-    return rec ? cloneJson(rec.device) : undefined;
+    return rec ? cloneDeviceInstance(rec.device, true, true) : undefined;
   }
 
   /**
@@ -1499,14 +1916,14 @@ export class KnxProject {
       });
 
       return {
-        ...cloneJson(co),
+        ...cloneComObjectInstanceRef(co),
         groupAddresses,
         linkedGroupAddresses,
         dpt: co.datapointType ? this.resolveDatapointType(co.datapointType) : undefined,
       };
     });
 
-    const parameters: KnxResolvedParameterInstance[] = dev.parameterInstanceRefs.map((p) => cloneJson(p));
+    const parameters: KnxResolvedParameterInstance[] = dev.parameterInstanceRefs.map(cloneParameterInstanceRef);
 
     const appId = summary.applicationProgramRefId;
     const mfrCat = summary.manufacturerId ? this.catalogs.get(summary.manufacturerId) : undefined;
@@ -1521,12 +1938,22 @@ export class KnxProject {
       lastUsedApduLength: dev.lastUsedApduLength,
       readMaxApduLength: dev.readMaxApduLength,
       readMaxRoutingApduLength: dev.readMaxRoutingApduLength,
-      additionalAddresses: cloneJson(dev.additionalAddresses),
-      ipConfig: dev.ipConfig ? cloneJson(dev.ipConfig) : undefined,
-      security: dev.security ? cloneJson(dev.security) : undefined,
-      busInterfaces: cloneJson(dev.busInterfaces),
-      moduleInstances: cloneJson(dev.moduleInstances),
-      groupObjectTree: dev.groupObjectTree ? cloneJson(dev.groupObjectTree) : undefined,
+      additionalAddresses: dev.additionalAddresses.map((a) =>
+        a.extraAttrs ? { ...a, extraAttrs: { ...a.extraAttrs } } : { ...a },
+      ),
+      ipConfig: dev.ipConfig
+        ? dev.ipConfig.extraAttrs
+          ? { ...dev.ipConfig, extraAttrs: { ...dev.ipConfig.extraAttrs } }
+          : { ...dev.ipConfig }
+        : undefined,
+      security: dev.security
+        ? dev.security.extraAttrs
+          ? { ...dev.security, extraAttrs: { ...dev.security.extraAttrs } }
+          : { ...dev.security }
+        : undefined,
+      busInterfaces: dev.busInterfaces.map(cloneBusInterface),
+      moduleInstances: dev.moduleInstances.map(cloneModuleInstance),
+      groupObjectTree: dev.groupObjectTree ? cloneGoTree(dev.groupObjectTree) : undefined,
       comObjects,
       parameters,
       hasLoadedImage: Boolean(dev.loadedImage),
@@ -1625,7 +2052,16 @@ export class KnxProject {
         const pType = app.parameterTypes.get(baseParam.parameterTypeId);
         let enumText: string | undefined;
         if (pType?.detail.kind === "Restriction") {
-          const ev = pType.detail.enumerations.find((e) => String(e.value) === param.value);
+          let enumMap = ENUM_BY_VALUE_CACHE.get(pType.detail);
+          if (!enumMap) {
+            enumMap = new Map();
+            for (const e of pType.detail.enumerations) {
+              const key = String(e.value);
+              if (!enumMap.has(key)) enumMap.set(key, e);
+            }
+            ENUM_BY_VALUE_CACHE.set(pType.detail, enumMap);
+          }
+          const ev = enumMap.get(param.value);
           if (ev) {
             enumText = app.translations?.get(ev.id)?.Text ?? ev.text;
           }
@@ -1649,7 +2085,7 @@ export class KnxProject {
   // ---- Group Address & Communication Matrix queries ----
 
   public getGroupRanges(installationId?: string): KnxGroupRange[] {
-    return cloneJson(this.getInst(installationId).groupRanges);
+    return this.getInst(installationId).groupRanges.map(cloneGroupRange);
   }
 
   public getGroupAddresses(
@@ -1671,11 +2107,12 @@ export class KnxProject {
     const out: KnxGroupAddressView[] = [];
 
     for (const inst of insts) {
-      const gaMap = this.buildGaLookupMap(inst);
+      const idx = this.getInstIndex(inst);
+      const gaMap = idx.gaLookupMap;
       const linkDevCounts = new Map<string, Set<string>>();
       const linkCoCounts = new Map<string, number>();
 
-      for (const devRec of this.iterAllDevices(inst.installationId)) {
+      for (const devRec of idx.allDevices) {
         for (const co of devRec.device.comObjectInstanceRefs) {
           for (const lk of co.links) {
             const hit = gaMap.get(lk);
@@ -1691,7 +2128,7 @@ export class KnxProject {
         }
       }
 
-      for (const rec of this.iterAllGroupAddresses(inst.installationId)) {
+      for (const rec of idx.allGas) {
         if (filter.rangeId && !rec.rangePathIds.includes(filter.rangeId)) continue;
         const main = (rec.ga.address >> 11) & 0x1f;
         const middle = (rec.ga.address >> 8) & 0x07;
@@ -1736,7 +2173,7 @@ export class KnxProject {
         }
 
         out.push({
-          ...cloneJson(rec.ga),
+          ...cloneGroupAddress(rec.ga),
           installationId: inst.installationId,
           shortId: stripInstallationPrefix(this.projectInfo.id, inst.installationId, rec.ga.id),
           addressFormatted,
@@ -1757,9 +2194,10 @@ export class KnxProject {
     const rec = this.findGroupAddressRecord(idOrAddress, installationId);
     if (!rec) return undefined;
     const links = this.getGroupAddressLinks(rec.ga.id, rec.installation.installationId);
-    const uniqueDevices = new Set(links.map((l) => l.deviceId));
+    const uniqueDevices = new Set<string>();
+    for (const l of links) uniqueDevices.add(l.deviceId);
     return {
-      ...cloneJson(rec.ga),
+      ...cloneGroupAddress(rec.ga),
       installationId: rec.installation.installationId,
       shortId: stripInstallationPrefix(this.projectInfo.id, rec.installation.installationId, rec.ga.id),
       addressFormatted: formatGroupAddressByStyle(rec.ga.address, this.projectInfo.groupAddressStyle),
@@ -1782,7 +2220,7 @@ export class KnxProject {
     const targetShort = stripInstallationPrefix(this.projectInfo.id, rec.installation.installationId, rec.ga.id);
 
     const out: KnxGroupAddressLinkEntry[] = [];
-    for (const devRec of this.iterAllDevices(rec.installation.installationId)) {
+    for (const devRec of this.getInstIndex(rec.installation).allDevices) {
       const dev = devRec.device;
       const prodHit = dev.productRefId ? this.productIndex.get(dev.productRefId) : undefined;
       for (const co of dev.comObjectInstanceRefs) {
@@ -1820,28 +2258,37 @@ export class KnxProject {
     filter: { installationId?: string; linkedOnly?: boolean; search?: string } = {},
   ): KnxCommunicationMatrixEntry[] {
     const inst = this.getInst(filter.installationId);
-    const gaMap = this.buildGaLookupMap(inst);
-    const linksByGaId = new Map<string, KnxGroupAddressLinkEntry[]>();
+    const instIdx = this.getInstIndex(inst);
+    const gaMap = instIdx.gaLookupMap;
+    const style = this.projectInfo.groupAddressStyle;
+    const q = filter.search?.trim().toLowerCase();
 
-    for (const devRec of this.iterAllDevices(inst.installationId)) {
+    const linksByGaId = new Map<string, KnxGroupAddressLinkEntry[]>();
+    const linkDevSets = new Map<string, Set<string>>();
+
+    for (const devRec of instIdx.allDevices) {
       const dev = devRec.device;
       const ia = this.computeIndividualAddress(devRec);
       const prodHit = dev.productRefId ? this.productIndex.get(dev.productRefId) : undefined;
+      const devName = dev.name ?? "";
+      const devDesc = dev.description ?? "";
+      const prodName = prodHit?.product.text;
       for (const co of dev.comObjectInstanceRefs) {
-        co.links.forEach((lk, idx) => {
-          const hit = gaMap.get(lk);
-          if (!hit) return;
-          let arr = linksByGaId.get(hit.ga.id);
+        for (let idx = 0; idx < co.links.length; idx++) {
+          const hit = gaMap.get(co.links[idx]);
+          if (!hit) continue;
+          const gaId = hit.ga.id;
+          let arr = linksByGaId.get(gaId);
           if (!arr) {
             arr = [];
-            linksByGaId.set(hit.ga.id, arr);
+            linksByGaId.set(gaId, arr);
           }
           arr.push({
             deviceId: dev.id,
             individualAddress: ia,
-            deviceName: dev.name ?? "",
-            deviceDescription: dev.description ?? "",
-            productName: prodHit?.product.text,
+            deviceName: devName,
+            deviceDescription: devDesc,
+            productName: prodName,
             comObjectRefId: co.refId,
             comObjectText: co.text,
             channelId: co.channelId,
@@ -1856,30 +2303,72 @@ export class KnxProject {
               readOnInit: co.readOnInitFlag,
             },
           });
-        });
+          let devSet = linkDevSets.get(gaId);
+          if (!devSet) {
+            devSet = new Set();
+            linkDevSets.set(gaId, devSet);
+          }
+          devSet.add(dev.id);
+        }
       }
     }
 
-    const gas = this.getGroupAddresses({
-      installationId: inst.installationId,
-      linkedOnly: filter.linkedOnly,
-      search: filter.search,
-    });
-    return gas.map((ga) => ({
-      groupAddress: ga,
-      links: linksByGaId.get(ga.id) ?? [],
-    }));
+    const out: KnxCommunicationMatrixEntry[] = [];
+    for (const rec of instIdx.allGas) {
+      const links = linksByGaId.get(rec.ga.id) ?? [];
+      if (filter.linkedOnly && links.length === 0) continue;
+
+      const dpt = rec.ga.datapointType ? this.resolveDatapointType(rec.ga.datapointType) : undefined;
+      const addressFormatted = formatGroupAddressByStyle(rec.ga.address, style);
+      const address3Level = formatGroupAddressByStyle(rec.ga.address, "ThreeLevel");
+      const rangePath = rec.rangePathNames.join(" / ");
+
+      if (q) {
+        const hay = [
+          rec.ga.id,
+          addressFormatted,
+          address3Level,
+          String(rec.ga.address),
+          rec.ga.name,
+          rec.ga.description,
+          rec.ga.comment,
+          rec.ga.datapointType,
+          dpt?.formatted,
+          dpt?.name,
+          rangePath,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+
+      const gaView: KnxGroupAddressView = {
+        ...cloneGroupAddress(rec.ga),
+        installationId: inst.installationId,
+        shortId: stripInstallationPrefix(this.projectInfo.id, inst.installationId, rec.ga.id),
+        addressFormatted,
+        address3Level,
+        rangePathIds: rec.rangePathIds,
+        rangePath,
+        dpt,
+        linkedDeviceCount: linkDevSets.get(rec.ga.id)?.size ?? 0,
+        linkedComObjectCount: links.length,
+      };
+      out.push({ groupAddress: gaView, links });
+    }
+    return out;
   }
 
   // ---- Locations & Trades queries ----
 
   public getLocations(installationId?: string): KnxSpace[] {
-    return cloneJson(this.getInst(installationId).locations);
+    return this.getInst(installationId).locations.map((s) => cloneSpace(s, true));
   }
 
   public getSpace(spaceId: string, installationId?: string): KnxSpace | undefined {
     const sp = this.findSpaceById(this.getInst(installationId).locations, spaceId);
-    return sp ? cloneJson(sp) : undefined;
+    return sp ? cloneSpace(sp, true) : undefined;
   }
 
   public getDeviceLocationPath(deviceIdOrIa: string, installationId?: string): string | undefined {
@@ -1898,7 +2387,7 @@ export class KnxProject {
       const next = [...trail, sp.name || sp.id];
       if (!spaceId || sp.id === spaceId) {
         for (const fn of sp.functions) {
-          out.push({ spaceId: sp.id, spacePath: next.join(" / "), fn: cloneJson(fn) });
+          out.push({ spaceId: sp.id, spacePath: next.join(" / "), fn: cloneFunction(fn, true) });
         }
       }
       for (const child of sp.spaces) walk(child, next);
@@ -1908,12 +2397,12 @@ export class KnxProject {
   }
 
   public getTrades(installationId?: string): KnxTrade[] {
-    return cloneJson(this.getInst(installationId).trades);
+    return this.getInst(installationId).trades.map((t) => cloneTrade(t, true));
   }
 
   public getTrade(tradeId: string, installationId?: string): KnxTrade | undefined {
     const tr = this.findTradeById(this.getInst(installationId).trades, tradeId);
-    return tr ? cloneJson(tr) : undefined;
+    return tr ? cloneTrade(tr, true) : undefined;
   }
 
   // ---- Catalogs, Baggages, Archive & Unified Search ----
@@ -2145,26 +2634,34 @@ export class KnxProject {
     };
     for (const tr of inst.trades) walkTr(tr, []);
 
-    const products = this.listCatalogProducts()
-      .filter((p) => {
-        if (!q) return true;
-        return (
-          p.text.toLowerCase().includes(q) ||
-          p.orderNumber.toLowerCase().includes(q) ||
-          p.hardwareName.toLowerCase().includes(q) ||
-          p.manufacturerName.toLowerCase().includes(q) ||
-          p.productRefId.toLowerCase().includes(q)
-        );
-      })
-      .slice(0, limit)
-      .map((p) => ({
-        manufacturerId: p.manufacturerId,
-        manufacturerName: p.manufacturerName,
-        productRefId: p.productRefId,
-        hardware2ProgramRefId: p.hardware2ProgramRefIds[0],
-        text: p.text,
-        orderNumber: p.orderNumber,
-      }));
+    const products: KnxProjectSearchResult["products"] = [];
+    for (const cat of this.catalogs.values()) {
+      if (products.length >= limit) break;
+      for (const hw of cat.hardware) {
+        if (products.length >= limit) break;
+        const firstH2pId = hw.hardware2Programs[0]?.id;
+        for (const prod of hw.products) {
+          if (
+            !q ||
+            prod.text.toLowerCase().includes(q) ||
+            prod.orderNumber.toLowerCase().includes(q) ||
+            hw.name.toLowerCase().includes(q) ||
+            cat.name.toLowerCase().includes(q) ||
+            prod.id.toLowerCase().includes(q)
+          ) {
+            products.push({
+              manufacturerId: cat.manufacturerId,
+              manufacturerName: cat.name,
+              productRefId: prod.id,
+              hardware2ProgramRefId: firstH2pId,
+              text: prod.text,
+              orderNumber: prod.orderNumber,
+            });
+            if (products.length >= limit) break;
+          }
+        }
+      }
+    }
 
     return { devices, groupAddresses, groupRanges, spaces, functions, trades, products };
   }
@@ -2596,13 +3093,14 @@ export class KnxProject {
 
     // Auto-populate coupler Filter Table when opening a session for a Line/Area Coupler (e.g. MV-091A / MV-2920)
     if (deviceIa && dev.address === 0 && isCouplerMaskVersion(app.maskVersion)) {
-      const filters = this.computeFilterTables(rec.installation.installationId);
-      const matchedCoupler =
-        filters.lineCouplers.find((c) => c.couplerAddress === deviceIa) ??
-        filters.areaCouplers.find((c) => c.couplerAddress === deviceIa);
+      const matchedCoupler = this.computeSingleCouplerFilterTable(
+        rec.installation,
+        rec.area?.address,
+        rec.line?.address,
+      );
       if (matchedCoupler) {
         initialConfig.filterTable = matchedCoupler.filterTableBitmaskHex;
-        initialConfig.isAreaCoupler = matchedCoupler.couplerType === "area";
+        initialConfig.isAreaCoupler = matchedCoupler.isAreaCoupler;
       }
     }
 
@@ -2995,7 +3493,7 @@ export class KnxProject {
       this.addLine(area.id, { address: 0, name: "Main line", mediumTypeRefId: "MT-5" }, inst.installationId);
     }
     this.markModified();
-    return cloneJson(area);
+    return cloneArea(area, true, true);
   }
 
   public updateArea(
@@ -3020,7 +3518,7 @@ export class KnxProject {
     Object.assign(area, patch);
     inst.topology.areas.sort((a, b) => a.address - b.address);
     this.markModified();
-    return cloneJson(area);
+    return cloneArea(area, true, true);
   }
 
   public removeArea(idOrAddress: string | number, installationId?: string): boolean {
@@ -3091,7 +3589,7 @@ export class KnxProject {
     area.lines.push(line);
     area.lines.sort((a, b) => a.address - b.address);
     this.markModified();
-    return cloneJson(line);
+    return cloneLine(line, true, true);
   }
 
   public updateLine(
@@ -3116,7 +3614,7 @@ export class KnxProject {
     Object.assign(line, patch);
     area.lines.sort((a, b) => a.address - b.address);
     this.markModified();
-    return cloneJson(line);
+    return cloneLine(line, true, true);
   }
 
   public removeLine(lineIdOrCoords: string | { area: number; line: number }, installationId?: string): boolean {
@@ -3164,7 +3662,7 @@ export class KnxProject {
     };
     line.segments.push(seg);
     this.markModified();
-    return cloneJson(seg);
+    return cloneSegment(seg, true, true);
   }
 
   // ---- Devices ----
@@ -3225,9 +3723,8 @@ export class KnxProject {
       }
     }
 
-    const allDevIds = this.iterAllDevices(inst.installationId).map((r) => r.device.id);
-    const maxDi = extractMaxNumericSuffix(allDevIds, "DI");
-    const devId = input.id ?? `${this.projectInfo.id}-${inst.installationId}_DI-${maxDi + 1}`;
+    const idx = this.getInstIndex(inst);
+    const devId = input.id ?? `${this.projectInfo.id}-${inst.installationId}_DI-${idx.maxDeviceSuffix + 1}`;
     const serialNumberB64 = input.serialNumber ? encodeKnxSerialNumberBase64(input.serialNumber) : undefined;
 
     const dev: KnxDeviceInstance = {
@@ -3265,6 +3762,31 @@ export class KnxProject {
       line.devices.push(dev);
     }
 
+    const rec: DeviceLocationRecord = {
+      device: dev,
+      installation: inst,
+      area,
+      line,
+      segment: targetSegment,
+      unassigned: false,
+    };
+    idx.allDevices.push(rec);
+    idx.internalDevices.push({ device: dev, areaAddress: area.address, lineAddress: line.address });
+    idx.deviceById.set(dev.id, rec);
+    const shortId = stripInstallationPrefix(this.projectInfo.id, inst.installationId, dev.id);
+    if (!idx.deviceByShortId.has(shortId)) idx.deviceByShortId.set(shortId, rec);
+    const ia = this.computeIndividualAddress(rec);
+    if (ia && !idx.deviceByIa.has(ia)) idx.deviceByIa.set(ia, rec);
+    if (input.id) {
+      const m = DI_SUFFIX_RE.exec(dev.id);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (n > idx.maxDeviceSuffix) idx.maxDeviceSuffix = n;
+      }
+    } else {
+      idx.maxDeviceSuffix++;
+    }
+
     if (input.spaceId) {
       this.assignDeviceToSpace(dev.id, input.spaceId, inst.installationId);
     }
@@ -3272,12 +3794,10 @@ export class KnxProject {
       this.assignDeviceToTrade(dev.id, input.tradeId, inst.installationId);
     }
 
-    this.markModified();
-    return this.summarizeDevice(
-      { device: dev, installation: inst, area, line, segment: targetSegment, unassigned: false },
-      this.buildDeviceSpaceIndex(inst),
-      this.buildDeviceTradeIndex(inst),
-    );
+    this.markModified(true);
+    const spaceIdx = input.spaceId || input.id ? this.buildDeviceSpaceIndex(inst) : EMPTY_SPACE_INDEX;
+    const tradeIdx = input.tradeId || input.id ? this.buildDeviceTradeIndex(inst) : EMPTY_ARRAY_MAP;
+    return this.summarizeDevice(rec, spaceIdx, tradeIdx);
   }
 
   public updateDevice(
@@ -3535,8 +4055,8 @@ export class KnxProject {
 
     dev.lastModified = nowIsoUtc();
     dev.communicationPartLoaded = false;
-    this.markModified();
-    return cloneJson(co);
+    this.markModified(true);
+    return cloneComObjectInstanceRef(co);
   }
 
   public linkComObjectToGroupAddress(
@@ -3563,8 +4083,8 @@ export class KnxProject {
 
     rec.device.lastModified = nowIsoUtc();
     rec.device.communicationPartLoaded = false;
-    this.markModified();
-    return cloneJson(co);
+    this.markModified(true);
+    return cloneComObjectInstanceRef(co);
   }
 
   public unlinkComObjectFromGroupAddress(
@@ -3647,7 +4167,7 @@ export class KnxProject {
       inst.groupRanges.sort((a, b) => a.rangeStart - b.rangeStart);
     }
     this.markModified();
-    return cloneJson(gr);
+    return cloneGroupRange(gr);
   }
 
   /**
@@ -3722,7 +4242,7 @@ export class KnxProject {
     if (!gr) throw new Error(`GroupRange "${rangeId}" not found`);
     Object.assign(gr, patch);
     this.markModified();
-    return cloneJson(gr);
+    return cloneGroupRange(gr);
   }
 
   public removeGroupRange(rangeId: string, options: { recursive?: boolean; installationId?: string } = {}): boolean {
@@ -3831,9 +4351,8 @@ export class KnxProject {
       );
     }
 
-    const allGaIds = this.iterAllGroupAddresses(inst.installationId).map((r) => r.ga.id);
-    const maxGa = extractMaxNumericSuffix(allGaIds, "GA");
-    const gaId = input.id ?? `${this.projectInfo.id}-${inst.installationId}_GA-${maxGa + 1}`;
+    const idx = this.getInstIndex(inst);
+    const gaId = input.id ?? `${this.projectInfo.id}-${inst.installationId}_GA-${idx.maxGaSuffix + 1}`;
 
     // Normalize DPT if passed in dot notation like "1.001" -> "DPST-1-1"
     let dptRaw = input.datapointType;
@@ -3857,10 +4376,54 @@ export class KnxProject {
       key: input.key,
       puid: this.allocatePuid(),
     };
-    targetRange.groupAddresses.push(ga);
-    targetRange.groupAddresses.sort((a, b) => a.address - b.address);
-    this.markModified();
-    return this.getGroupAddress(ga.id, inst.installationId)!;
+    const gaArr = targetRange.groupAddresses;
+    gaArr.push(ga);
+    if (gaArr.length > 1 && gaArr[gaArr.length - 2].address > ga.address) {
+      gaArr.sort((a, b) => a.address - b.address);
+    }
+
+    const rangeMeta = idx.rangeMetaById.get(targetRange.id);
+    const rangePathIds = rangeMeta?.pathIds ?? [targetRange.id];
+    const rangePathNames = rangeMeta?.pathNames ?? [targetRange.name];
+    const gaRec: GroupAddressRecord = {
+      ga,
+      installation: inst,
+      parentRange: targetRange,
+      rangePathIds,
+      rangePathNames,
+    };
+    const address3Level = formatGroupAddressByStyle(ga.address, "ThreeLevel");
+    const shortId = stripInstallationPrefix(this.projectInfo.id, inst.installationId, ga.id);
+    idx.allGas.push(gaRec);
+    idx.internalGas.push({ ga, address3Level, addressInt: ga.address });
+    idx.gaById.set(ga.id, gaRec);
+    if (!idx.gaByShortId.has(shortId)) idx.gaByShortId.set(shortId, gaRec);
+    if (!idx.gaByInt.has(ga.address)) idx.gaByInt.set(ga.address, gaRec);
+    idx.gaLookupMap.set(ga.id, gaRec);
+    idx.gaLookupMap.set(shortId, gaRec);
+    if (input.id) {
+      const m = GA_SUFFIX_RE.exec(ga.id);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (n > idx.maxGaSuffix) idx.maxGaSuffix = n;
+      }
+    } else {
+      idx.maxGaSuffix++;
+    }
+
+    this.markModified(true);
+    return {
+      ...cloneGroupAddress(ga),
+      installationId: inst.installationId,
+      shortId,
+      addressFormatted: formatGroupAddressByStyle(ga.address, this.projectInfo.groupAddressStyle),
+      address3Level,
+      rangePathIds,
+      rangePath: rangePathNames.join(" / "),
+      dpt: ga.datapointType ? this.resolveDatapointType(ga.datapointType) : undefined,
+      linkedDeviceCount: 0,
+      linkedComObjectCount: 0,
+    };
   }
 
   public updateGroupAddress(
@@ -3991,7 +4554,7 @@ export class KnxProject {
       inst.locations.push(sp);
     }
     this.markModified();
-    return cloneJson(sp);
+    return cloneSpace(sp, true);
   }
 
   public updateSpace(
@@ -4003,7 +4566,7 @@ export class KnxProject {
     if (!sp) throw new Error(`Space "${spaceId}" not found`);
     Object.assign(sp, patch);
     this.markModified();
-    return cloneJson(sp);
+    return cloneSpace(sp, true);
   }
 
   public removeSpace(spaceId: string, installationId?: string): boolean {
@@ -4028,7 +4591,9 @@ export class KnxProject {
     if (!sp) throw new Error(`Space "${spaceId}" not found`);
     if (!sp.deviceInstanceRefs.includes(rec.device.id)) {
       sp.deviceInstanceRefs.push(rec.device.id);
-      this.markModified();
+      const idx = this.instIndexCache.get(rec.installation.installationId);
+      if (idx) idx.spaceIndex = null;
+      this.markModified(true);
     }
   }
 
@@ -4100,7 +4665,7 @@ export class KnxProject {
     };
     sp.functions.push(fn);
     this.markModified();
-    return cloneJson(fn);
+    return cloneFunction(fn, true);
   }
 
   public removeFunction(functionId: string, installationId?: string): boolean {
@@ -4160,7 +4725,7 @@ export class KnxProject {
       inst.trades.push(tr);
     }
     this.markModified();
-    return cloneJson(tr);
+    return cloneTrade(tr, true);
   }
 
   public updateTrade(
@@ -4172,7 +4737,7 @@ export class KnxProject {
     if (!tr) throw new Error(`Trade "${tradeId}" not found`);
     Object.assign(tr, patch);
     this.markModified();
-    return cloneJson(tr);
+    return cloneTrade(tr, true);
   }
 
   public removeTrade(tradeId: string, installationId?: string): boolean {
@@ -4197,7 +4762,9 @@ export class KnxProject {
     if (!tr) throw new Error(`Trade "${tradeId}" not found`);
     if (!tr.deviceInstanceRefs.includes(rec.device.id)) {
       tr.deviceInstanceRefs.push(rec.device.id);
-      this.markModified();
+      const idx = this.instIndexCache.get(rec.installation.installationId);
+      if (idx) idx.tradeIndex = null;
+      this.markModified(true);
     }
   }
 
@@ -4476,7 +5043,7 @@ export class KnxProject {
   // ---- Device BusInterfaces (IP Tunneling slots / gateways) & AdditionalAddresses ----
 
   public getDeviceBusInterfaces(idOrIa: string, installationId?: string): KnxBusInterface[] {
-    return cloneJson(this.requireDeviceRecord(idOrIa, installationId).device.busInterfaces);
+    return this.requireDeviceRecord(idOrIa, installationId).device.busInterfaces.map(cloneBusInterface);
   }
 
   public setDeviceBusInterface(
@@ -4512,8 +5079,8 @@ export class KnxProject {
         existing.connectors = input.connectors.map((c) => ({ groupAddressRefId: resolveConnectorRefId(c) }));
       }
       dev.lastModified = nowIsoUtc();
-      this.markModified();
-      return cloneJson(existing);
+      this.markModified(true);
+      return cloneBusInterface(existing);
     }
 
     const created: KnxBusInterface = {
@@ -4527,8 +5094,8 @@ export class KnxProject {
     };
     dev.busInterfaces.push(created);
     dev.lastModified = nowIsoUtc();
-    this.markModified();
-    return cloneJson(created);
+    this.markModified(true);
+    return cloneBusInterface(created);
   }
 
   public removeDeviceBusInterface(idOrIa: string, refId: string, installationId?: string): boolean {
@@ -4537,7 +5104,7 @@ export class KnxProject {
     rec.device.busInterfaces = rec.device.busInterfaces.filter((bi) => bi.refId !== refId);
     if (rec.device.busInterfaces.length === before) return false;
     rec.device.lastModified = nowIsoUtc();
-    this.markModified();
+    this.markModified(true);
     return true;
   }
 
@@ -4555,8 +5122,8 @@ export class KnxProject {
     if (existing) {
       Object.assign(existing, input);
       dev.lastModified = nowIsoUtc();
-      this.markModified();
-      return cloneJson(existing);
+      this.markModified(true);
+      return existing.extraAttrs ? { ...existing, extraAttrs: { ...existing.extraAttrs } } : { ...existing };
     }
     const entry: KnxAdditionalAddress = {
       address: input.address,
@@ -4567,8 +5134,8 @@ export class KnxProject {
     dev.additionalAddresses.push(entry);
     dev.additionalAddresses.sort((a, b) => a.address - b.address);
     dev.lastModified = nowIsoUtc();
-    this.markModified();
-    return cloneJson(entry);
+    this.markModified(true);
+    return { ...entry };
   }
 
   public removeDeviceAdditionalAddress(idOrIa: string, address: number, installationId?: string): boolean {
@@ -4579,6 +5146,110 @@ export class KnxProject {
     rec.device.lastModified = nowIsoUtc();
     this.markModified();
     return true;
+  }
+
+  private computeSingleCouplerFilterTable(
+    inst: KnxInstallation,
+    areaAddr?: number,
+    lineAddr?: number,
+  ): { filterTableBitmaskHex: string; isAreaCoupler: boolean } | undefined {
+    if (areaAddr === undefined || lineAddr === undefined) return undefined;
+    const isAreaCoupler = lineAddr === 0;
+    if (isAreaCoupler && areaAddr <= 0) return undefined;
+
+    const area = inst.topology.areas.find((a) => a.address === areaAddr);
+    if (!area) return undefined;
+    const line = area.lines.find((l) => l.address === lineAddr);
+    if (!line) return undefined;
+
+    const idx = this.getInstIndex(inst);
+    const gaMap = idx.gaLookupMap;
+
+    const mask = Buffer.alloc(8192, 0);
+    const setBit = (addr: number) => {
+      const v = addr & 0xffff;
+      mask[v >> 3] |= 1 << (v & 7);
+    };
+
+    const walkRanges = (ranges: KnxGroupRange[], parentUnfiltered: boolean) => {
+      for (const gr of ranges) {
+        const isUnf = parentUnfiltered || Boolean(gr.unfiltered);
+        for (const ga of gr.groupAddresses) {
+          if (isUnf || ga.unfiltered) setBit(ga.address);
+        }
+        walkRanges(gr.groupRanges, isUnf);
+      }
+    };
+    walkRanges(inst.groupRanges, false);
+
+    if (isAreaCoupler) {
+      const areasByGaInt = new Map<number, Set<number>>();
+      const addAreaUsage = (gaInt: number, devAreaAddr: number) => {
+        let aSet = areasByGaInt.get(gaInt);
+        if (!aSet) {
+          aSet = new Set();
+          areasByGaInt.set(gaInt, aSet);
+        }
+        aSet.add(devAreaAddr);
+      };
+      for (const devRec of idx.allDevices) {
+        if (devRec.unassigned || !devRec.area || !devRec.line) continue;
+        for (const co of devRec.device.comObjectInstanceRefs) {
+          for (const lk of co.links) {
+            const hit = gaMap.get(lk);
+            if (hit) addAreaUsage(hit.ga.address, devRec.area.address);
+          }
+        }
+        for (const bi of devRec.device.busInterfaces) {
+          for (const conn of bi.connectors) {
+            const hit = gaMap.get(conn.groupAddressRefId);
+            if (hit) addAreaUsage(hit.ga.address, devRec.area.address);
+          }
+        }
+      }
+      for (const [gaInt, areaSet] of areasByGaInt.entries()) {
+        if (areaSet.has(areaAddr) && areaSet.size > 1) setBit(gaInt);
+      }
+    } else {
+      const lineKey = `${areaAddr}.${lineAddr}`;
+      const linesByGaInt = new Map<number, Set<string>>();
+      const addLineUsage = (gaInt: number, devAreaAddr: number, devLineAddr: number) => {
+        const key = `${devAreaAddr}.${devLineAddr}`;
+        let lSet = linesByGaInt.get(gaInt);
+        if (!lSet) {
+          lSet = new Set();
+          linesByGaInt.set(gaInt, lSet);
+        }
+        lSet.add(key);
+      };
+      for (const devRec of idx.allDevices) {
+        if (devRec.unassigned || !devRec.area || !devRec.line) continue;
+        for (const co of devRec.device.comObjectInstanceRefs) {
+          for (const lk of co.links) {
+            const hit = gaMap.get(lk);
+            if (hit) addLineUsage(hit.ga.address, devRec.area.address, devRec.line.address);
+          }
+        }
+        for (const bi of devRec.device.busInterfaces) {
+          for (const conn of bi.connectors) {
+            const hit = gaMap.get(conn.groupAddressRefId);
+            if (hit) addLineUsage(hit.ga.address, devRec.area.address, devRec.line.address);
+          }
+        }
+      }
+      for (const [gaInt, lineSet] of linesByGaInt.entries()) {
+        if (lineSet.has(lineKey) && lineSet.size > 1) setBit(gaInt);
+      }
+    }
+
+    for (const addInt of line.additionalGroupAddresses) {
+      setBit(addInt);
+    }
+
+    return {
+      filterTableBitmaskHex: mask.toString("hex").toUpperCase(),
+      isAreaCoupler,
+    };
   }
 
   // ---- Automatic KNX Line / Area Coupler Filter Table Calculator ----
@@ -4808,7 +5479,7 @@ export class KnxProject {
     }
 
     this.markModified();
-    return cloneJson(inst);
+    return cloneInstallation(inst, true, true);
   }
 
   public updateInstallation(
@@ -4829,7 +5500,7 @@ export class KnxProject {
     const inst = this.getInst(installationId);
     Object.assign(inst, patch);
     this.markModified();
-    return cloneJson(inst);
+    return cloneInstallation(inst, true, true);
   }
 
   public removeInstallation(installationId: string): boolean {
@@ -4846,7 +5517,7 @@ export class KnxProject {
   // ---- Project UserFiles & HistoryEntries CRUD ----
 
   public listUserFiles(): KnxProjectUserFile[] {
-    return cloneJson(this.userFiles);
+    return this.userFiles.map(cloneUserFile);
   }
 
   public addUserFile(filename: string, content: Buffer | string, comment?: string): KnxProjectUserFile {
@@ -4862,13 +5533,13 @@ export class KnxProject {
     const existing = this.userFiles.find((u) => u.filename === safeName);
     if (existing) {
       if (comment !== undefined) existing.comment = comment;
-      this.markModified();
-      return cloneJson(existing);
+      this.markModified(true);
+      return cloneUserFile(existing);
     }
     const record: KnxProjectUserFile = { filename: safeName, comment };
     this.userFiles.push(record);
-    this.markModified();
-    return cloneJson(record);
+    this.markModified(true);
+    return cloneUserFile(record);
   }
 
   public readUserFile(filename: string): Buffer {
@@ -4888,12 +5559,12 @@ export class KnxProject {
     this.extraArchiveEntries.delete(entryPath);
     this.removedArchiveEntries.add(entryPath);
     if (this.userFiles.length === before) return false;
-    this.markModified();
+    this.markModified(true);
     return true;
   }
 
   public getHistoryEntries(): KnxProjectHistoryEntry[] {
-    return cloneJson(this.historyEntries);
+    return this.historyEntries.map(cloneHistoryEntry);
   }
 
   public addHistoryEntry(entry: {
@@ -4909,8 +5580,8 @@ export class KnxProject {
       detail: entry.detail,
     };
     this.historyEntries.push(rec);
-    this.markModified();
-    return cloneJson(rec);
+    this.markModified(true);
+    return cloneHistoryEntry(rec);
   }
 
   // ============================================================================

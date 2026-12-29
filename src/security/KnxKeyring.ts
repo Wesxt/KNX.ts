@@ -2,9 +2,19 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { computeCrc32 } from "../programming/ZipReader";
 import { KNXHelper } from "../utils/KNXHelper";
 import type { KnxDataSecure } from "./KnxDataSecure";
 import { deriveKeyringPasswordKey, parseKey16 } from "./KnxSecureKeys";
+
+function isAllDigits(s: string): boolean {
+  if (s.length === 0) return false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
 
 /**
  * Normalizes a KNX Group Address from ETS integer string (e.g. `"2049"`), number (`2049`),
@@ -19,13 +29,12 @@ export function normalizeKeyringGroupAddress(address: string | number): {
     return { formatted: KNXHelper.GetAddress(intValue, "/"), intValue };
   }
   const trimmed = address.trim();
-  if (/^\d+$/.test(trimmed)) {
+  if (isAllDigits(trimmed)) {
     const intValue = parseInt(trimmed, 10) & 0xffff;
     return { formatted: KNXHelper.GetAddress(intValue, "/"), intValue };
   }
-  const buf = KNXHelper.GetAddress_(trimmed);
-  const intValue = buf.readUInt16BE(0);
-  return { formatted: KNXHelper.GetAddress(buf, "/"), intValue };
+  const intValue = KNXHelper.addressToUint16(trimmed);
+  return { formatted: KNXHelper.GetAddress(intValue, "/"), intValue };
 }
 
 export interface KeyringInterfaceEntry {
@@ -164,27 +173,35 @@ interface XmlElementNode {
   children: XmlElementNode[];
 }
 
+const XML_ESCAPE_MAP: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;",
+};
+
+const XML_UNESCAPE_MAP: Record<string, string> = {
+  "&quot;": '"',
+  "&apos;": "'",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&amp;": "&",
+};
+
 function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+  if (!/[&<>"']/.test(value)) return value;
+  return value.replace(/[&<>"']/g, (ch) => XML_ESCAPE_MAP[ch]);
 }
 
 function unescapeXml(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
+  if (!value.includes("&")) return value;
+  return value.replace(/&(?:quot|apos|lt|gt|amp);/g, (m) => XML_UNESCAPE_MAP[m]);
 }
 
 function parseIndividualAddressSortable(ia: string): number {
   try {
-    return KNXHelper.GetAddress_(ia).readUInt16BE(0);
+    return KNXHelper.addressToUint16(ia);
   } catch {
     return 0x10000;
   }
@@ -194,17 +211,6 @@ function formatIsoCreated(input?: string | Date): string {
   if (typeof input === "string" && input.trim()) return input.trim();
   const date = input instanceof Date ? input : new Date();
   return date.toISOString().replace(/\.\d{3}Z$/, "Z");
-}
-
-function computeCrc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    crc ^= buf[i];
-    for (let j = 0; j < 8; j++) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
 }
 
 function buildSingleFileZip(entryName: string, content: Buffer): Buffer {
@@ -300,20 +306,18 @@ function parseAttributes(attrString: string): Record<string, string> {
  * Lightweight, zero-dependency XML element tree parser tailored for ETS .knxkeys XML files.
  */
 function parseKeyringXmlTree(xml: string): XmlElementNode {
-  const cleaned = xml
-    .replace(/^\uFEFF/, "")
-    .replace(/<\?xml[\s\S]*?\?>/gi, "")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .trim();
+  const source = xml.includes("<!--") ? xml.replace(/<!--[\s\S]*?-->/g, "") : xml;
+  const startIdx = source.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   const tagRegex = /<\/?([A-Za-z0-9_:-]+)([^>]*?)(\/?)>/g;
+  tagRegex.lastIndex = startIdx;
   const stack: XmlElementNode[] = [];
   let root: XmlElementNode | null = null;
   let match: RegExpExecArray | null;
 
-  while ((match = tagRegex.exec(cleaned)) !== null) {
+  while ((match = tagRegex.exec(source)) !== null) {
     const fullTag = match[0];
-    const isClosing = fullTag.startsWith("</");
+    const isClosing = fullTag.charCodeAt(1) === 47; // '/'
     const tagName = match[1];
     const attrPart = match[2] || "";
     const isSelfClosing = match[3] === "/";
@@ -388,6 +392,68 @@ function extractXmlFromZipBuffer(zipBuffer: Buffer): string {
   throw new Error("Unable to extract XML from .knxkeys archive");
 }
 
+const SIG_TAG_START = Buffer.from([1]);
+const SIG_TAG_END = Buffer.from([2]);
+
+function looksLikeXmlBuffer(buf: Buffer): boolean {
+  let i = 0;
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    i = 3;
+  }
+  while (i < buf.length) {
+    const b = buf[i];
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) {
+      i++;
+      continue;
+    }
+    return b === 0x3c; // '<'
+  }
+  return false;
+}
+
+function computeKeyringSignatureFromTree(
+  root: XmlElementNode,
+  passwordHash: Buffer,
+): { signature?: Buffer; computed: Buffer } {
+  const signatureB64 = root.attrs.Signature ?? "";
+  const hash = crypto.createHash("sha256");
+  const lenBuf = Buffer.alloc(1);
+
+  const appendString = (value: string) => {
+    const byteLen = Buffer.byteLength(value, "utf8");
+    lenBuf[0] = byteLen & 0xff;
+    hash.update(lenBuf);
+    if (byteLen > 0) hash.update(value, "utf8");
+  };
+
+  const walk = (node: XmlElementNode) => {
+    hash.update(SIG_TAG_START);
+    const colonIdx = node.name.indexOf(":");
+    const localName = colonIdx !== -1 ? node.name.slice(colonIdx + 1) : node.name;
+    appendString(localName);
+    const keys = Object.keys(node.attrs);
+    if (keys.length > 1) keys.sort();
+    for (let i = 0; i < keys.length; i++) {
+      const attr = keys[i];
+      if (attr === "xmlns" || attr === "Signature") continue;
+      appendString(attr);
+      appendString(String(node.attrs[attr]));
+    }
+    const children = node.children;
+    for (let i = 0; i < children.length; i++) {
+      walk(children[i]);
+    }
+    hash.update(SIG_TAG_END);
+  };
+
+  walk(root);
+  appendString(passwordHash.toString("base64"));
+
+  const computed = Buffer.from(hash.digest().subarray(0, 16));
+  const signature = signatureB64.trim() ? Buffer.from(signatureB64, "base64") : undefined;
+  return { signature, computed };
+}
+
 /**
  * Computes the canonical 16-byte ETS Keyring signature over the parsed XML tree.
  */
@@ -396,35 +462,7 @@ export function computeKeyringSignatureFromXml(
   passwordHash: Buffer,
 ): { signature?: Buffer; computed: Buffer } {
   const root = parseKeyringXmlTree(xmlContent);
-  const signatureB64 = root.attrs.Signature ?? "";
-
-  const chunks: Buffer[] = [];
-  const appendString = (value: string) => {
-    const encoded = Buffer.from(value, "utf8");
-    chunks.push(Buffer.from([encoded.length & 0xff]), encoded);
-  };
-
-  const walk = (node: XmlElementNode) => {
-    chunks.push(Buffer.from([1]));
-    const localName = node.name.includes(":") ? node.name.split(":").pop()! : node.name;
-    appendString(localName);
-    for (const attr of Object.keys(node.attrs).sort()) {
-      if (attr === "xmlns" || attr === "Signature") continue;
-      appendString(attr);
-      appendString(String(node.attrs[attr]));
-    }
-    for (const child of node.children) {
-      walk(child);
-    }
-    chunks.push(Buffer.from([2]));
-  };
-
-  walk(root);
-  appendString(passwordHash.toString("base64"));
-
-  const computed = Buffer.from(crypto.createHash("sha256").update(Buffer.concat(chunks)).digest().subarray(0, 16));
-  const signature = signatureB64.trim() ? Buffer.from(signatureB64, "base64") : undefined;
-  return { signature, computed };
+  return computeKeyringSignatureFromTree(root, passwordHash);
 }
 
 /**
@@ -480,23 +518,17 @@ export class KnxKeyring {
   public loadSync(source: string | Buffer, password: string, options: KeyringLoadOptions = {}): void {
     let xmlContent: string;
     if (Buffer.isBuffer(source)) {
-      const trimmed = source.toString("utf8").trim();
-      if (trimmed.startsWith("<")) {
-        xmlContent = trimmed;
-      } else {
-        xmlContent = extractXmlFromZipBuffer(source);
-      }
+      xmlContent = looksLikeXmlBuffer(source) ? source.toString("utf8") : extractXmlFromZipBuffer(source);
     } else if (fs.existsSync(source)) {
       const fileBuf = fs.readFileSync(source);
-      const asText = fileBuf.toString("utf8").trim();
-      xmlContent = asText.startsWith("<") ? asText : extractXmlFromZipBuffer(fileBuf);
+      xmlContent = looksLikeXmlBuffer(fileBuf) ? fileBuf.toString("utf8") : extractXmlFromZipBuffer(fileBuf);
     } else {
       const trimmed = source.trim();
       if (trimmed.startsWith("<")) {
         xmlContent = trimmed;
       } else {
         const buf = Buffer.from(trimmed, "base64");
-        xmlContent = extractXmlFromZipBuffer(buf);
+        xmlContent = looksLikeXmlBuffer(buf) ? buf.toString("utf8") : extractXmlFromZipBuffer(buf);
       }
     }
 
@@ -508,7 +540,7 @@ export class KnxKeyring {
     this.passwordHash = deriveKeyringPasswordKey(password);
 
     if (options.validateSignature !== false) {
-      const { signature, computed } = computeKeyringSignatureFromXml(xmlContent, this.passwordHash);
+      const { signature, computed } = computeKeyringSignatureFromTree(root, this.passwordHash);
       if (!signature) {
         throw new Error("Keyring signature verification failed: missing Signature attribute");
       }
@@ -726,24 +758,38 @@ export class KnxKeyring {
    */
   public getGroupSenders(address: string | number): string[] {
     let targetInt: number | undefined;
+    let formattedTarget: string | undefined;
     try {
-      targetInt = normalizeKeyringGroupAddress(address).intValue;
+      const norm = normalizeKeyringGroupAddress(address);
+      targetInt = norm.intValue;
+      formattedTarget = norm.formatted;
     } catch {
       // Fall back to exact string match
     }
     const senders = new Set<string>();
     for (const iface of this.interfaces.values()) {
-      for (const [gaKey, list] of iface.groupAddresses.entries()) {
-        let match = typeof address === "string" && gaKey === address;
-        if (!match && targetInt !== undefined) {
-          try {
-            match = normalizeKeyringGroupAddress(gaKey).intValue === targetInt;
-          } catch {
-            match = false;
-          }
+      if (typeof address === "string") {
+        const exact = iface.groupAddresses.get(address);
+        if (exact) {
+          for (const ia of exact) senders.add(ia);
         }
-        if (match) {
-          for (const ia of list) senders.add(ia);
+      }
+      if (formattedTarget !== undefined && formattedTarget !== address) {
+        const byFormatted = iface.groupAddresses.get(formattedTarget);
+        if (byFormatted) {
+          for (const ia of byFormatted) senders.add(ia);
+        }
+      }
+      if (targetInt !== undefined) {
+        for (const [gaKey, list] of iface.groupAddresses.entries()) {
+          if (gaKey === address || gaKey === formattedTarget) continue;
+          try {
+            if (normalizeKeyringGroupAddress(gaKey).intValue === targetInt) {
+              for (const ia of list) senders.add(ia);
+            }
+          } catch {
+            // Ignore malformed GA key
+          }
         }
       }
     }
@@ -1071,7 +1117,20 @@ export class KnxKeyring {
     const project = options.project ?? this.project;
     const gaFormat = options.groupAddressFormat ?? "3-level";
 
-    const iv = Buffer.from(crypto.createHash("sha256").update(Buffer.from(created, "utf8")).digest().subarray(0, 16));
+    const iv = Buffer.from(crypto.createHash("sha256").update(created, "utf8").digest().subarray(0, 16));
+
+    const sigHash = crypto.createHash("sha256");
+    const lenBuf = Buffer.alloc(1);
+    const sigStr = (value: string) => {
+      const byteLen = Buffer.byteLength(value, "utf8");
+      lenBuf[0] = byteLen & 0xff;
+      sigHash.update(lenBuf);
+      if (byteLen > 0) sigHash.update(value, "utf8");
+    };
+    const sigAttr = (name: string, value: string) => {
+      sigStr(name);
+      sigStr(value);
+    };
 
     const formatGa = (raw: string): string => {
       try {
@@ -1099,19 +1158,39 @@ export class KnxKeyring {
     }
     rootAttrs.push(`CreatedBy="${escapeXml(createdBy)}"`);
     rootAttrs.push(`Created="${escapeXml(created)}"`);
+    const sigPlaceholderIdx = rootAttrs.length;
     rootAttrs.push('Signature="__PENDING_SIGNATURE__"');
     rootAttrs.push('xmlns="http://knx.org/xml/keyring/1"');
-    lines.push(`<Keyring ${rootAttrs.join(" ")}>`);
+    lines.push(""); // placeholder for <Keyring ...> at index 1
+
+    // Root element hash: attrs sorted: Created, CreatedBy, Project
+    sigHash.update(SIG_TAG_START);
+    sigStr("Keyring");
+    sigAttr("Created", created);
+    sigAttr("CreatedBy", createdBy);
+    if (project !== undefined && project !== "") {
+      sigAttr("Project", project);
+    }
 
     // 1. <Backbone ... />
     for (const bb of this.backbones) {
       const attrs: string[] = [];
+      let encKey: string | undefined;
       if (bb.multicastAddress) attrs.push(`MulticastAddress="${escapeXml(bb.multicastAddress)}"`);
       if (bb.latency !== undefined) attrs.push(`Latency="${bb.latency}"`);
       if (bb.decryptedKey) {
-        attrs.push(`Key="${encryptKey16AesCbc(bb.decryptedKey, passwordHash, iv)}"`);
+        encKey = encryptKey16AesCbc(bb.decryptedKey, passwordHash, iv);
+        attrs.push(`Key="${encKey}"`);
       }
       lines.push(`  <Backbone ${attrs.join(" ")} />`);
+
+      // Sorted: Key, Latency, MulticastAddress
+      sigHash.update(SIG_TAG_START);
+      sigStr("Backbone");
+      if (encKey !== undefined) sigAttr("Key", encKey);
+      if (bb.latency !== undefined) sigAttr("Latency", String(bb.latency));
+      if (bb.multicastAddress) sigAttr("MulticastAddress", bb.multicastAddress);
+      sigHash.update(SIG_TAG_END);
     }
 
     // 2. <Interface ...>
@@ -1125,12 +1204,26 @@ export class KnxKeyring {
       attrs.push(`IndividualAddress="${escapeXml(iface.individualAddress)}"`);
       if (iface.host) attrs.push(`Host="${escapeXml(iface.host)}"`);
       if (iface.userId !== undefined) attrs.push(`UserID="${iface.userId}"`);
+      let encPassword: string | undefined;
       if (iface.decryptedPassword !== undefined) {
-        attrs.push(`Password="${encryptPasswordAesCbc(iface.decryptedPassword, passwordHash, iv)}"`);
+        encPassword = encryptPasswordAesCbc(iface.decryptedPassword, passwordHash, iv);
+        attrs.push(`Password="${encPassword}"`);
       }
+      let encAuth: string | undefined;
       if (iface.decryptedAuthentication !== undefined) {
-        attrs.push(`Authentication="${encryptPasswordAesCbc(iface.decryptedAuthentication, passwordHash, iv)}"`);
+        encAuth = encryptPasswordAesCbc(iface.decryptedAuthentication, passwordHash, iv);
+        attrs.push(`Authentication="${encAuth}"`);
       }
+
+      // Sorted: Authentication, Host, IndividualAddress, Password, Type, UserID
+      sigHash.update(SIG_TAG_START);
+      sigStr("Interface");
+      if (encAuth !== undefined) sigAttr("Authentication", encAuth);
+      if (iface.host) sigAttr("Host", iface.host);
+      sigAttr("IndividualAddress", iface.individualAddress);
+      if (encPassword !== undefined) sigAttr("Password", encPassword);
+      sigAttr("Type", iface.type);
+      if (iface.userId !== undefined) sigAttr("UserID", String(iface.userId));
 
       const sortedIfaceGroups = Array.from(iface.groupAddresses.entries()).sort(
         ([a], [b]) => gaSortKey(a) - gaSortKey(b),
@@ -1140,10 +1233,18 @@ export class KnxKeyring {
       } else {
         lines.push(`  <Interface ${attrs.join(" ")}>`);
         for (const [gaKey, senders] of sortedIfaceGroups) {
-          lines.push(`    <Group Address="${escapeXml(formatGa(gaKey))}" Senders="${escapeXml(senders.join(" "))}" />`);
+          const gaFormatted = formatGa(gaKey);
+          const sendersJoined = senders.join(" ");
+          lines.push(`    <Group Address="${escapeXml(gaFormatted)}" Senders="${escapeXml(sendersJoined)}" />`);
+          sigHash.update(SIG_TAG_START);
+          sigStr("Group");
+          sigAttr("Address", gaFormatted);
+          sigAttr("Senders", sendersJoined);
+          sigHash.update(SIG_TAG_END);
         }
         lines.push("  </Interface>");
       }
+      sigHash.update(SIG_TAG_END);
     }
 
     // 3. <GroupAddresses>
@@ -1152,10 +1253,19 @@ export class KnxKeyring {
       .sort((a, b) => (a.addressInt ?? gaSortKey(a.address)) - (b.addressInt ?? gaSortKey(b.address)));
     if (sortedGroups.length > 0) {
       lines.push("  <GroupAddresses>");
+      sigHash.update(SIG_TAG_START);
+      sigStr("GroupAddresses");
       for (const g of sortedGroups) {
+        const gaFormatted = formatGa(g.address);
         const encKey = encryptKey16AesCbc(g.decryptedKey!, passwordHash, iv);
-        lines.push(`    <Group Address="${escapeXml(formatGa(g.address))}" Key="${encKey}" />`);
+        lines.push(`    <Group Address="${escapeXml(gaFormatted)}" Key="${encKey}" />`);
+        sigHash.update(SIG_TAG_START);
+        sigStr("Group");
+        sigAttr("Address", gaFormatted);
+        sigAttr("Key", encKey);
+        sigHash.update(SIG_TAG_END);
       }
+      sigHash.update(SIG_TAG_END);
       lines.push("  </GroupAddresses>");
     }
 
@@ -1166,37 +1276,61 @@ export class KnxKeyring {
     );
     if (sortedDevices.length > 0) {
       lines.push("  <Devices>");
+      sigHash.update(SIG_TAG_START);
+      sigStr("Devices");
       for (const dev of sortedDevices) {
         const attrs: string[] = [`IndividualAddress="${escapeXml(dev.individualAddress)}"`];
+        let encToolKey: string | undefined;
         if (dev.decryptedToolKey) {
-          attrs.push(`ToolKey="${encryptKey16AesCbc(dev.decryptedToolKey, passwordHash, iv)}"`);
+          encToolKey = encryptKey16AesCbc(dev.decryptedToolKey, passwordHash, iv);
+          attrs.push(`ToolKey="${encToolKey}"`);
         }
+        let encMgmtPwd: string | undefined;
         if (dev.decryptedManagementPassword !== undefined) {
-          attrs.push(
-            `ManagementPassword="${encryptPasswordAesCbc(dev.decryptedManagementPassword, passwordHash, iv)}"`,
-          );
+          encMgmtPwd = encryptPasswordAesCbc(dev.decryptedManagementPassword, passwordHash, iv);
+          attrs.push(`ManagementPassword="${encMgmtPwd}"`);
         }
+        let encDevAuth: string | undefined;
         if (dev.decryptedAuthentication !== undefined) {
-          attrs.push(`Authentication="${encryptPasswordAesCbc(dev.decryptedAuthentication, passwordHash, iv)}"`);
+          encDevAuth = encryptPasswordAesCbc(dev.decryptedAuthentication, passwordHash, iv);
+          attrs.push(`Authentication="${encDevAuth}"`);
         }
+        let seqStr: string | undefined;
         if (dev.sequenceNumberBigInt !== undefined) {
-          attrs.push(`SequenceNumber="${dev.sequenceNumberBigInt.toString()}"`);
+          seqStr = dev.sequenceNumberBigInt.toString();
+          attrs.push(`SequenceNumber="${seqStr}"`);
         } else if (dev.sequenceNumber !== undefined) {
-          attrs.push(`SequenceNumber="${Math.trunc(dev.sequenceNumber)}"`);
+          seqStr = String(Math.trunc(dev.sequenceNumber));
+          attrs.push(`SequenceNumber="${seqStr}"`);
         }
         if (dev.serialNumber) {
           attrs.push(`SerialNumber="${escapeXml(dev.serialNumber)}"`);
         }
         lines.push(`    <Device ${attrs.join(" ")} />`);
+
+        // Sorted: Authentication, IndividualAddress, ManagementPassword, SequenceNumber, SerialNumber, ToolKey
+        sigHash.update(SIG_TAG_START);
+        sigStr("Device");
+        if (encDevAuth !== undefined) sigAttr("Authentication", encDevAuth);
+        sigAttr("IndividualAddress", dev.individualAddress);
+        if (encMgmtPwd !== undefined) sigAttr("ManagementPassword", encMgmtPwd);
+        if (seqStr !== undefined) sigAttr("SequenceNumber", seqStr);
+        if (dev.serialNumber) sigAttr("SerialNumber", dev.serialNumber);
+        if (encToolKey !== undefined) sigAttr("ToolKey", encToolKey);
+        sigHash.update(SIG_TAG_END);
       }
+      sigHash.update(SIG_TAG_END);
       lines.push("  </Devices>");
     }
 
     lines.push("</Keyring>");
+    sigHash.update(SIG_TAG_END);
+    sigStr(passwordHash.toString("base64"));
 
-    const unsignedXml = lines.join("\r\n");
-    const { computed } = computeKeyringSignatureFromXml(unsignedXml, passwordHash);
-    return unsignedXml.replace('Signature="__PENDING_SIGNATURE__"', `Signature="${computed.toString("base64")}"`);
+    const signatureB64 = sigHash.digest().subarray(0, 16).toString("base64");
+    rootAttrs[sigPlaceholderIdx] = `Signature="${signatureB64}"`;
+    lines[1] = `<Keyring ${rootAttrs.join(" ")}>`;
+    return lines.join("\r\n");
   }
 
   /**

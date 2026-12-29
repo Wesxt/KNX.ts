@@ -37,9 +37,108 @@ import { InvalidKnxAddressException } from "../errors/InvalidKnxAddresExeption";
  * @see https://github.com/estbeetoo/knx.js
  */
 export class KNXHelper {
+  private static readonly MAX_ADDRESS_CACHE_SIZE = 4096;
+  private static readonly _addressCache = new Map<string, number>();
+
   constructor() {
     throw new Error("This class is static");
   }
+
+  /**
+   * Parses a KNX address string (individual `"a.b.c"`, 3-level group `"m/g/s"`, or 2-level group `"m/s"`)
+   * into an unsigned 16-bit integer (`0..65535`) with zero regex/split/Buffer allocations.
+   * Preserves `GetAddress_` semantics (2-level group main `0..15`, sub `0..2047`).
+   */
+  static addressToUint16(address: string): number {
+    if (typeof address !== "string" || address.length === 0) {
+      throw new InvalidKnxAddressException(address);
+    }
+
+    const cached = KNXHelper._addressCache.get(address);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const len = address.length;
+    const isGroup = address.indexOf("/") !== -1;
+    const sepCode = isGroup ? 47 : 46; // '/' : '.'
+
+    let sepCount = 0;
+    let p0 = 0;
+    let p1 = 0;
+    let p2 = 0;
+    let l0 = 0;
+    let l1 = 0;
+    let l2 = 0;
+    let curVal = 0;
+    let curLen = 0;
+
+    for (let i = 0; i < len; i++) {
+      const code = address.charCodeAt(i);
+      if (code >= 48 && code <= 57) {
+        curVal = curVal * 10 + (code - 48);
+        curLen++;
+      } else if (code === sepCode) {
+        if (curLen === 0) {
+          throw new InvalidKnxAddressException(address);
+        }
+        if (sepCount === 0) {
+          p0 = curVal;
+          l0 = curLen;
+        } else if (sepCount === 1) {
+          p1 = curVal;
+          l1 = curLen;
+        } else {
+          throw new InvalidKnxAddressException(address);
+        }
+        sepCount++;
+        curVal = 0;
+        curLen = 0;
+      } else {
+        throw new InvalidKnxAddressException(address);
+      }
+    }
+
+    if (curLen === 0) {
+      throw new InvalidKnxAddressException(address);
+    }
+
+    let result: number;
+    if (!isGroup) {
+      // Individual address: a.b.c (0..15, 0..15, 0..255), lengths <= 2, <= 2, <= 3
+      p2 = curVal;
+      l2 = curLen;
+      if (sepCount !== 2 || l0 > 2 || l1 > 2 || l2 > 3 || p0 > 15 || p1 > 15 || p2 > 255) {
+        throw new InvalidKnxAddressException(address);
+      }
+      result = ((p0 & 0x0f) << 12) | ((p1 & 0x0f) << 8) | (p2 & 0xff);
+    } else if (sepCount === 2) {
+      // 3-level group address: m/g/s (0..31, 0..7, 0..255), lengths <= 2, <= 1, <= 3
+      p2 = curVal;
+      l2 = curLen;
+      if (l0 > 2 || l1 > 1 || l2 > 3 || p0 > 31 || p1 > 7 || p2 > 255) {
+        throw new InvalidKnxAddressException(address);
+      }
+      result = ((p0 & 0x1f) << 11) | ((p1 & 0x07) << 8) | (p2 & 0xff);
+    } else if (sepCount === 1) {
+      // 2-level group address: m/s (0..15, 0..2047), lengths <= 2, <= 4
+      p1 = curVal;
+      l1 = curLen;
+      if (l0 > 2 || l1 > 4 || p0 > 15 || p1 > 2047) {
+        throw new InvalidKnxAddressException(address);
+      }
+      result = ((p0 & 0x0f) << 11) | (p1 & 0x7ff);
+    } else {
+      throw new InvalidKnxAddressException(address);
+    }
+
+    if (KNXHelper._addressCache.size >= KNXHelper.MAX_ADDRESS_CACHE_SIZE) {
+      KNXHelper._addressCache.clear();
+    }
+    KNXHelper._addressCache.set(address, result);
+    return result;
+  }
+
   /**
    * Parses a KNX Buffer (2 bytes) into its string representation according to the specified format.
    * If `addr` is a string, delegates to {@link GetAddress_} to return a Buffer.
@@ -60,11 +159,26 @@ export class KNXHelper {
       return this.GetAddress_(addr);
     }
 
-    // 2. Number case: convert to 2-byte Buffer and recurse
+    // 2. Number case: zero-alloc bitwise extraction from uint16
     if (typeof addr === "number") {
-      const buffer = Buffer.alloc(2);
-      buffer.writeUint16BE(addr & 0xffff);
-      return this.GetAddress(buffer, separator, threeLevelAddressing) as string;
+      const u16 = addr & 0xffff;
+      const highByte = (u16 >>> 8) & 0xff;
+      const lowByte = u16 & 0xff;
+
+      if (separator === "/") {
+        if (!threeLevelAddressing) {
+          const main = highByte >> 3;
+          const sub = ((highByte & 0x07) << 8) | lowByte;
+          return `${main}/${sub}`;
+        }
+        const main = (highByte >> 3) & 0x1f;
+        const middle = highByte & 0x07;
+        return `${main}/${middle}/${lowByte}`;
+      }
+
+      const area = highByte >> 4;
+      const line = highByte & 0x0f;
+      return `${area}.${line}.${lowByte}`;
     }
 
     // 3. Buffer case
@@ -114,6 +228,31 @@ export class KNXHelper {
    * @returns 2-byte buffer with the encoded address
    */
   static addressToBuffer(address: string, separator = ".", group = false, threeLevelAddressing = true): Buffer {
+    if (typeof address === "string") {
+      let useFastPath = false;
+      if (group && separator === "/") {
+        const firstSlash = address.indexOf("/");
+        if (firstSlash !== -1) {
+          const secondSlash = address.indexOf("/", firstSlash + 1);
+          useFastPath = threeLevelAddressing ? secondSlash !== -1 : secondSlash === -1;
+        }
+      } else if (!group && separator === "." && threeLevelAddressing) {
+        useFastPath = address.indexOf("/") === -1;
+      }
+
+      if (useFastPath) {
+        try {
+          const u16 = this.addressToUint16(address);
+          const addr = Buffer.alloc(2);
+          addr[0] = (u16 >>> 8) & 0xff;
+          addr[1] = u16 & 0xff;
+          return addr;
+        } catch {
+          // Fall through to preserve exact addressToBuffer error messages & edge cases
+        }
+      }
+    }
+
     const parts = address.split(separator).map(Number);
     const addr = Buffer.alloc(2);
     if (parts.length < (threeLevelAddressing ? 3 : 2)) {
@@ -151,52 +290,11 @@ export class KNXHelper {
    * @returns
    */
   static GetAddress_(address: string) {
-    try {
-      const addr = Buffer.alloc(2);
-      let threeLevelAddressing = true;
-      let parts;
-      const group = address.indexOf("/") !== -1;
-      if (!group) {
-        // individual address
-        parts = address.split(".");
-        if (parts.length != 3 || parts[0].length > 2 || parts[1].length > 2 || parts[2].length > 3)
-          throw new InvalidKnxAddressException(address);
-      } else {
-        // group address
-        parts = address.split("/");
-        if (parts.length != 3 || parts[0].length > 2 || parts[1].length > 1 || parts[2].length > 3) {
-          if (parts.length != 2 || parts[0].length > 2 || parts[1].length > 4)
-            throw new InvalidKnxAddressException(address);
-          threeLevelAddressing = false;
-        }
-      }
-      if (!threeLevelAddressing) {
-        let part = parseInt(parts[0]);
-        if (part > 15) throw new InvalidKnxAddressException(address);
-        addr[0] = (part << 3) & 255;
-        part = parseInt(parts[1]);
-        if (part > 2047) throw new InvalidKnxAddressException(address);
-        const part2 = Buffer.alloc(2);
-        part2.writeUInt16BE(part, 0);
-        if (part2.length > 2) throw new InvalidKnxAddressException(address);
-        addr[0] = (addr[0] | part2[0]) & 255;
-        addr[1] = part2[1];
-      } else {
-        let part = parseInt(parts[0]);
-        if (part > 31) throw new InvalidKnxAddressException(address);
-        addr[0] = group ? (part << 3) & 255 : (part << 4) & 255;
-        part = parseInt(parts[1]);
-        if ((group && part > 7) || (!group && part > 15)) throw new InvalidKnxAddressException(address);
-        addr[0] = (addr[0] | part) & 255;
-        part = parseInt(parts[2]);
-        if (part > 255) throw new InvalidKnxAddressException(address);
-        addr[1] = part & 255;
-      }
-      return addr;
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    } catch (e) {
-      throw new InvalidKnxAddressException(address);
-    }
+    const u16 = this.addressToUint16(address);
+    const addr = Buffer.alloc(2);
+    addr[0] = (u16 >>> 8) & 0xff;
+    addr[1] = u16 & 0xff;
+    return addr;
   }
 
   static GetDataLength(data: Buffer, isShort: boolean = false) {
@@ -293,25 +391,40 @@ export class KNXHelper {
    * @returns true if the address is valid; false otherwise.
    */
   static isValidGroupAddress(address: string): boolean {
-    const threeLevelRegex = /^(\d{1,2})\/(\d{1,2})\/(\d{1,3})$/;
-    const twoLevelRegex = /^(\d{1,2})\/(\d{1,4})$/;
-    const oneLevelRegex = /^\d+$/;
+    if (typeof address !== "string" || address.length === 0) return false;
 
-    let match;
-    if ((match = address.match(threeLevelRegex))) {
-      const main = parseInt(match[1], 10);
-      const middle = parseInt(match[2], 10);
-      const sub = parseInt(match[3], 10);
-      return main >= 0 && main <= 31 && middle >= 0 && middle <= 7 && sub >= 0 && sub <= 255;
-    } else if ((match = address.match(twoLevelRegex))) {
-      const main = parseInt(match[1], 10);
-      const sub = parseInt(match[2], 10);
-      return main >= 0 && main <= 31 && sub >= 0 && sub <= 2047;
-    } else if (oneLevelRegex.test(address)) {
-      const value = parseInt(address, 10);
-      return value >= 0 && value <= 65535;
+    let slashes = 0;
+    let val = 0;
+    let digitCount = 0;
+
+    for (let i = 0; i < address.length; i++) {
+      const code = address.charCodeAt(i);
+      if (code >= 48 && code <= 57) {
+        digitCount++;
+        val = val * 10 + (code - 48);
+        if (val > 65535) return false;
+      } else if (code === 47) {
+        if (digitCount === 0) return false;
+        if (slashes === 0) {
+          if (digitCount > 2 || val > 31) return false;
+          slashes = 1;
+        } else if (slashes === 1) {
+          if (digitCount > 2 || val > 7) return false;
+          slashes = 2;
+        } else {
+          return false;
+        }
+        val = 0;
+        digitCount = 0;
+      } else {
+        return false;
+      }
     }
-    return false;
+
+    if (digitCount === 0) return false;
+    if (slashes === 2) return digitCount <= 3 && val <= 255;
+    if (slashes === 1) return digitCount <= 4 && val <= 2047;
+    return val <= 65535;
   }
 
   /**
@@ -325,15 +438,29 @@ export class KNXHelper {
    * @returns true if the address is valid; false otherwise.
    */
   static isValidIndividualAddress(address: string): boolean {
-    const regex = /^(\d{1,2})\.(\d{1,2})\.(\d{1,3})$/;
-    const match = address.match(regex);
-    if (!match) return false;
+    if (typeof address !== "string" || address.length < 5 || address.length > 9) return false;
 
-    const area = parseInt(match[1], 10);
-    const line = parseInt(match[2], 10);
-    const device = parseInt(match[3], 10);
+    let dots = 0;
+    let val = 0;
+    let digitCount = 0;
 
-    return area >= 0 && area <= 15 && line >= 0 && line <= 15 && device >= 0 && device <= 255;
+    for (let i = 0; i < address.length; i++) {
+      const code = address.charCodeAt(i);
+      if (code >= 48 && code <= 57) {
+        digitCount++;
+        val = val * 10 + (code - 48);
+        if (val > 255) return false;
+      } else if (code === 46) {
+        if (digitCount === 0 || digitCount > 2 || val > 15 || dots >= 2) return false;
+        dots++;
+        val = 0;
+        digitCount = 0;
+      } else {
+        return false;
+      }
+    }
+
+    return dots === 2 && digitCount >= 1 && digitCount <= 3 && val <= 255;
   }
 
   /**

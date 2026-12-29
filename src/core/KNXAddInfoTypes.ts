@@ -3,6 +3,8 @@ import { Buffer } from "buffer";
 import { Status } from "./SystemStatus";
 import { DescribeEstructure } from "../@types/interfaces/ServiceMessage";
 
+const EMPTY_BUFFER = Buffer.alloc(0);
+
 /**
  * Interfaz base para todos los tipos de AddInfo.
  * Define las propiedades y métodos comunes.
@@ -40,11 +42,17 @@ export abstract class AddInfoBase implements IAddInfoType, DescribeEstructure {
     return this._dataLength;
   }
 
-  public get totalLength() {
-    return this.getBuffer().length;
+  public get totalLength(): number {
+    return 2 + this._dataLength;
   }
 
-  public abstract getBuffer(): Buffer;
+  public abstract writeTo(target: Buffer, offset: number): number;
+
+  public getBuffer(): Buffer {
+    const buffer = Buffer.alloc(this.totalLength);
+    this.writeTo(buffer, 0);
+    return buffer;
+  }
 
   public abstract describe(): ReturnType<DescribeEstructure["describe"]>;
 
@@ -62,8 +70,8 @@ export abstract class AddInfoBase implements IAddInfoType, DescribeEstructure {
       );
     }
 
-    const typeId = buffer.readUInt8(0);
-    const length = buffer.readUInt8(1);
+    const typeId = buffer[0];
+    const length = buffer[1];
 
     if (typeId !== expectedType) {
       throw new Error(
@@ -95,16 +103,17 @@ export class PLMediumInfo extends AddInfoBase {
   public static readonly TYPE_ID = 0x01;
   public static readonly DATA_LENGTH = 0x02;
 
+  private _domainAddress: Buffer;
+
   constructor(buffer?: Buffer) {
     super(PLMediumInfo.TYPE_ID, PLMediumInfo.DATA_LENGTH);
+    this._domainAddress = Buffer.alloc(2);
 
     if (buffer) {
       const data = AddInfoBase.parseDataBuffer(buffer, PLMediumInfo.TYPE_ID, PLMediumInfo.DATA_LENGTH);
       data.copy(this._domainAddress, 0, 2);
     }
   }
-
-  private _domainAddress: Buffer = Buffer.alloc(2);
 
   public set domainAddress(value: Buffer) {
     this._domainAddress = value;
@@ -114,12 +123,17 @@ export class PLMediumInfo extends AddInfoBase {
     return this._domainAddress;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target[offset + 2] = this._domainAddress[0];
+    target[offset + 3] = this._domainAddress[1];
+    return 4;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(4); // 1 (Type) + 1 (Length) + 2 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-    buffer.writeUInt8(this._domainAddress[0], 2);
-    buffer.writeUInt8(this._domainAddress[1], 3);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -143,7 +157,7 @@ export class PLMediumInfo extends AddInfoBase {
  */
 export class RFMediumInformation extends AddInfoBase {
   private _rfInfo: number = 0;
-  private _serialNumberOrDoA: Buffer = Buffer.alloc(6);
+  private _serialNumberOrDoA: Buffer;
   private _lfn: number = 0;
 
   public static readonly TYPE_ID = 0x02;
@@ -154,12 +168,14 @@ export class RFMediumInformation extends AddInfoBase {
 
     if (buffer) {
       const dataBuffer = AddInfoBase.parseDataBuffer(buffer, this._typeId, this._dataLength);
-      this._rfInfo = dataBuffer.readUInt8(0);
+      this._rfInfo = dataBuffer[0];
+      this._serialNumberOrDoA = Buffer.alloc(6);
       dataBuffer.copy(this._serialNumberOrDoA, 0, 1, 7);
-      this._lfn = dataBuffer.readUInt8(7);
+      this._lfn = dataBuffer[7];
     } else {
       // Valores por defecto
       this._rfInfo = 0b00000010; // Battery OK por defecto
+      this._serialNumberOrDoA = Buffer.alloc(6);
     }
   }
 
@@ -221,15 +237,18 @@ export class RFMediumInformation extends AddInfoBase {
 
   // --- Método getBuffer ---
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target[offset + 2] = this._rfInfo;
+    this._serialNumberOrDoA.copy(target, offset + 3);
+    target[offset + 9] = this._lfn;
+    return 10;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(10); // 1 (Type) + 1 (Length) + 8 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-
-    buffer.writeUInt8(this._rfInfo, 2);
-    this._serialNumberOrDoA.copy(buffer, 3);
-    buffer.writeUInt8(this._lfn, 9);
-
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -280,11 +299,16 @@ export class ExtendedRelativeTimestamp extends AddInfoBase {
     this._timestamp = value;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target.writeUInt32BE(this._timestamp, offset + 2);
+    return 6;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(6); // 1 (Type) + 1 (Length) + 4 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-    buffer.writeUInt32BE(this._timestamp, 2);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -339,12 +363,17 @@ export class BiBatInformation extends AddInfoBase {
     this._bibatBlock = value & 0xff;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target[offset + 2] = this._bibatCtrl;
+    target[offset + 3] = this._bibatBlock;
+    return 4;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(4); // 1 (Type) + 1 (Length) + 2 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-    buffer.writeUInt8(this._bibatCtrl, 2);
-    buffer.writeUInt8(this._bibatBlock, 3);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -427,14 +456,19 @@ export class RFMultiInformation extends AddInfoBase {
     this._receptionFrequency = value & 0xff;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target[offset + 2] = this._transmissionFrequency;
+    target[offset + 3] = this._callChannel;
+    target[offset + 4] = this._physicalAcknowledge;
+    target[offset + 5] = this._receptionFrequency;
+    return 6;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(6); // 1 (Type) + 1 (Length) + 4 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-    buffer.writeUInt8(this._transmissionFrequency, 2);
-    buffer.writeUInt8(this._callChannel, 3);
-    buffer.writeUInt8(this._physicalAcknowledge, 4);
-    buffer.writeUInt8(this._receptionFrequency, 5);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -491,12 +525,17 @@ export class PreambleAndPostamble extends AddInfoBase {
     this._postambleLength = value & 0xff;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target.writeUInt16BE(this._preambleLength, offset + 2);
+    target[offset + 4] = this._postambleLength;
+    return 5;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(5); // 1 (Type) + 1 (Length) + 3 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-    buffer.writeUInt16BE(this._preambleLength, 2);
-    buffer.writeUInt8(this._postambleLength, 4);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -588,18 +627,24 @@ export class RFFastACKInformation extends AddInfoBase {
     this._dataLength += 2;
   }
 
-  public getBuffer(): Buffer {
-    const buffer = Buffer.alloc(2 + this._dataLength);
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
 
-    let offset = 2;
-    for (const ack of this._fastAcks) {
-      buffer.writeUInt8(ack.status & 0xff, offset);
-      buffer.writeUInt8(ack.info & 0xff, offset + 1);
-      offset += 2;
+    let pos = offset + 2;
+    const acks = this._fastAcks;
+    for (let i = 0; i < acks.length; i++) {
+      target[pos] = acks[i].status & 0xff;
+      target[pos + 1] = acks[i].info & 0xff;
+      pos += 2;
     }
 
+    return 2 + this._dataLength;
+  }
+
+  public getBuffer(): Buffer {
+    const buffer = Buffer.alloc(2 + this._dataLength);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -624,7 +669,7 @@ export class RFFastACKInformation extends AddInfoBase {
 export class ManufacturerSpecificData extends AddInfoBase {
   private _manufacturerId: number = 0;
   private _subfunction: number = 0;
-  private _data: Buffer = Buffer.alloc(0);
+  private _data: Buffer;
 
   public static readonly TYPE_ID = 0xfe;
   public static readonly MIN_DATA_LENGTH = 3;
@@ -638,8 +683,8 @@ export class ManufacturerSpecificData extends AddInfoBase {
       if (buffer.length < 2) {
         throw new Error("[AddInfoTypeFEh] Buffer demasiado corto.");
       }
-      const typeId = buffer.readUInt8(0);
-      const length = buffer.readUInt8(1);
+      const typeId = buffer[0];
+      const length = buffer[1];
 
       if (typeId !== this._typeId) {
         throw new Error(
@@ -663,8 +708,10 @@ export class ManufacturerSpecificData extends AddInfoBase {
 
       this._dataLength = length;
       this._manufacturerId = dataBuffer.readUInt16BE(0);
-      this._subfunction = dataBuffer.readUInt8(2);
+      this._subfunction = dataBuffer[2];
       this._data = Buffer.from(dataBuffer.subarray(3));
+    } else {
+      this._data = EMPTY_BUFFER;
     }
   }
 
@@ -690,17 +737,20 @@ export class ManufacturerSpecificData extends AddInfoBase {
     this._dataLength = 3 + this._data.length;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    this._dataLength = 3 + this._data.length;
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target.writeUInt16BE(this._manufacturerId, offset + 2);
+    target[offset + 4] = this._subfunction;
+    this._data.copy(target, offset + 5);
+    return 2 + this._dataLength;
+  }
+
   public getBuffer(): Buffer {
     this._dataLength = 3 + this._data.length;
     const buffer = Buffer.alloc(2 + this._dataLength);
-
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-
-    buffer.writeUInt16BE(this._manufacturerId, 2);
-    buffer.writeUInt8(this._subfunction, 4);
-    this._data.copy(buffer, 5);
-
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -763,11 +813,16 @@ export class BusmonitorStatusInfo extends AddInfoBase {
     this._status = value;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target[offset + 2] = this._status.value;
+    return 3;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(3); // 1 (Type) + 1 (Length) + 1 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-    buffer.writeUInt8(this._status.value, 2);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -813,11 +868,16 @@ export class TimestampRelative extends AddInfoBase {
     this._timestamp = value & 0xffff;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target.writeUInt16BE(this._timestamp, offset + 2);
+    return 4;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(4); // 1 (Type) + 1 (Length) + 2 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-    buffer.writeUInt16BE(this._timestamp, 2);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -863,11 +923,16 @@ export class TimeDelayUntilSending extends AddInfoBase {
     this._delay = value & 0xffff;
   }
 
+  public writeTo(target: Buffer, offset: number): number {
+    target[offset] = this._typeId;
+    target[offset + 1] = this._dataLength;
+    target.writeUInt16BE(this._delay, offset + 2);
+    return 4;
+  }
+
   public getBuffer(): Buffer {
     const buffer = Buffer.alloc(4); // 1 (Type) + 1 (Length) + 2 (Data)
-    buffer.writeUInt8(this._typeId, 0);
-    buffer.writeUInt8(this._dataLength, 1);
-    buffer.writeUInt16BE(this._delay, 2);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 

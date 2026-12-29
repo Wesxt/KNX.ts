@@ -49,25 +49,24 @@ export enum TPCIType {
  * @see {@link https://my.knx.org/es/shop/knx-specifications?product_type=knx-specifications} - "Transport Layer of the KNX System, Version 01.02.03"
  */
 export class TPCI {
-  private _buffer: Buffer;
+  private _value: number;
 
   constructor(initialValue: TPCIType = 0) {
-    this._buffer = Buffer.alloc(1);
-    this._buffer.writeUint8(initialValue, 0);
+    this._value = initialValue & 0xff;
   }
 
   /**
    * Devuelve el valor crudo (8 bits) del TPCI/APCI.
    */
   getValue(): number {
-    return this._buffer[0];
+    return this._value;
   }
 
   /**
    * Asigna el valor crudo (8 bits) del TPCI.
    */
   setValue(value: number): void {
-    this._buffer[0] = (value & 0x3f) << 2;
+    this._value = ((value & 0x3f) << 2) & 0xff;
   }
 
   /**
@@ -76,14 +75,14 @@ export class TPCI {
    * - false → Bit 7 = 0 (Data)
    */
   get dataControlFlag(): boolean {
-    return ((this._buffer[0] >> 7) & 0x01) === 1;
+    return ((this._value >> 7) & 0x01) === 1;
   }
 
   set dataControlFlag(flag: boolean) {
     if (flag) {
-      this._buffer[0] |= 0x80; // Fija bit7 en 1
+      this._value |= 0x80; // Fija bit7 en 1
     } else {
-      this._buffer[0] &= 0x7f; // Limpia bit7
+      this._value &= 0x7f; // Limpia bit7
     }
   }
 
@@ -93,14 +92,14 @@ export class TPCI {
    * - false → Bit 6 = 0 (No numerado)
    */
   get numberedFlag(): boolean {
-    return ((this._buffer[0] >> 6) & 0x01) === 1;
+    return ((this._value >> 6) & 0x01) === 1;
   }
 
   set numberedFlag(flag: boolean) {
     if (flag) {
-      this._buffer[0] |= 0x40; // Fija bit6 en 1
+      this._value |= 0x40; // Fija bit6 en 1
     } else {
-      this._buffer[0] &= 0xbf; // 0xBF = 10111111, limpia bit6
+      this._value &= 0xbf; // 0xBF = 10111111, limpia bit6
     }
   }
 
@@ -109,7 +108,7 @@ export class TPCI {
    * Valor de 0 a 15.
    */
   get sequenceNumber(): number {
-    return (this._buffer[0] >> 2) & 0x0f;
+    return (this._value >> 2) & 0x0f;
   }
 
   set sequenceNumber(seq: number) {
@@ -117,9 +116,9 @@ export class TPCI {
       throw new Error("El número de secuencia debe estar entre 0 y 15");
     }
     // Limpiar bits 5..2: máscara para bits 5..2 es 0x3C (0011 1100)
-    this._buffer[0] &= ~0x3c;
+    this._value &= ~0x3c;
     // Pegar seq en bits 5..2
-    this._buffer[0] |= (seq & 0x0f) << 2;
+    this._value |= (seq & 0x0f) << 2;
   }
 
   /**
@@ -127,7 +126,7 @@ export class TPCI {
    * En esta clase se asumen en 0
    */
   get first2bitsOfAPCI(): number {
-    return this._buffer[0] & 0x03; // Máscara 00000011
+    return this._value & 0x03; // Máscara 00000011
   }
   /**
    * Primeros dos bits para el Application Layer Control Field (APCI)
@@ -136,21 +135,21 @@ export class TPCI {
     if (val < 0 || val > 3) {
       throw new Error("Los bits reservados deben estar entre 0 y 3");
     }
-    this._buffer[0] = (this._buffer[0] & 0xfc) | (val & 0x03);
+    this._value = (this._value & 0xfc) | (val & 0x03);
   }
 
   /**
    * Representa el TPCI como un Buffer (1 octeto).
    */
   toBuffer(): Buffer {
-    return Buffer.from(this._buffer);
+    return Buffer.from([this._value]);
   }
 
   /**
    * Representa el TPCI en hexadecimal.
    */
   toHex(): string {
-    return `0x${this._buffer[0].toString(16).padStart(2, "0").toUpperCase()}`;
+    return `0x${this._value.toString(16).padStart(2, "0").toUpperCase()}`;
   }
 
   /**

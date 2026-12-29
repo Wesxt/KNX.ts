@@ -224,7 +224,7 @@ export interface RecordDeviceCommissioningPatch {
 
 function iaToSortKey(ia: string): number {
   try {
-    return KNXHelper.GetAddress(ia, ".").readUInt16BE(0);
+    return KNXHelper.addressToUint16(ia);
   } catch {
     return 0xffff;
   }
@@ -311,41 +311,41 @@ export function computeProjectDeviceAuthorizedSenders(
   const instId = details.installationId;
   const selfIa = details.individualAddress;
 
-  // Build map of GA ID/shortId -> tunneling gateway IAs (including AdditionalAddresses) from all devices' BusInterfaces
+  // Build map of GA ID -> tunneling gateway IAs (including AdditionalAddresses) from all devices' BusInterfaces
   const busInterfaceSendersByGaId = new Map<string, Set<string>>();
-  const allDevices = project.getDevices({ installationId: instId });
-  const gaByKey = new Map<string, { id: string; address3Level: string; security?: string; key?: string }>();
-  for (const ga of project.getGroupAddresses({ installationId: instId })) {
-    const info = { id: ga.id, address3Level: ga.address3Level, security: ga.security, key: ga.key };
-    gaByKey.set(ga.id, info);
-    gaByKey.set(ga.shortId, info);
-    gaByKey.set(ga.address3Level, info);
-  }
-
-  for (const devSummary of allDevices) {
-    const devRaw = project.getDevice(devSummary.id, instId);
-    if (!devRaw || devRaw.busInterfaces.length === 0) continue;
+  for (const devEntry of project.getAllDevicesInternal(instId)) {
+    const devRaw = devEntry.device;
+    if (devRaw.busInterfaces.length === 0) continue;
     const devIas: string[] = [];
-    if (devSummary.individualAddress) devIas.push(devSummary.individualAddress);
-    if (devSummary.areaAddress !== undefined && devSummary.lineAddress !== undefined) {
+    if (devEntry.areaAddress !== undefined && devEntry.lineAddress !== undefined) {
+      if (devRaw.address !== undefined) {
+        devIas.push(`${devEntry.areaAddress}.${devEntry.lineAddress}.${devRaw.address}`);
+      }
       for (const add of devRaw.additionalAddresses) {
-        devIas.push(`${devSummary.areaAddress}.${devSummary.lineAddress}.${add.address}`);
+        devIas.push(`${devEntry.areaAddress}.${devEntry.lineAddress}.${add.address}`);
       }
     }
     if (devIas.length === 0) continue;
 
     for (const bi of devRaw.busInterfaces) {
       for (const conn of bi.connectors) {
-        const gaHit = gaByKey.get(conn.groupAddressRefId);
+        const gaHit = project.getGroupAddressRecordInternal(conn.groupAddressRefId, instId);
         if (!gaHit) continue;
-        let set = busInterfaceSendersByGaId.get(gaHit.id);
+        let set = busInterfaceSendersByGaId.get(gaHit.ga.id);
         if (!set) {
           set = new Set();
-          busInterfaceSendersByGaId.set(gaHit.id, set);
+          busInterfaceSendersByGaId.set(gaHit.ga.id, set);
         }
         for (const ia of devIas) set.add(ia);
       }
     }
+  }
+
+  // Single-pass communication matrix gives all GA metadata & links without O(G * D * C) scans
+  const matrix = project.getCommunicationMatrix({ installationId: instId });
+  const matrixByGaId = new Map<string, (typeof matrix)[number]>();
+  for (const entry of matrix) {
+    matrixByGaId.set(entry.groupAddress.id, entry);
   }
 
   const allSenders = new Set<string>();
@@ -357,14 +357,15 @@ export function computeProjectDeviceAuthorizedSenders(
       if (processedGaIds.has(linked.id)) continue;
       processedGaIds.add(linked.id);
 
-      const gaMeta = gaByKey.get(linked.id);
+      const matrixEntry = matrixByGaId.get(linked.id);
+      const gaMeta = matrixEntry?.groupAddress;
       const ga3Level = gaMeta?.address3Level ?? formatGroupAddressByStyle(linked.address, "ThreeLevel");
       if (options.onlySecureGroupAddresses && gaMeta?.security !== "On" && !gaMeta?.key) {
         continue;
       }
 
       const gaSenders = new Set<string>();
-      const links = project.getGroupAddressLinks(linked.id, instId);
+      const links = matrixEntry?.links ?? [];
       for (const lk of links) {
         if (!lk.individualAddress) continue;
         if (!options.includeSelf && (lk.deviceId === details.id || lk.individualAddress === selfIa)) continue;
@@ -713,8 +714,9 @@ export async function programProjectDevice(
   let hasSecureGa = false;
   for (const co of details.comObjects) {
     for (const lk of co.linkedGroupAddresses) {
-      const gaView = project.getGroupAddress(lk.id, instId);
-      const ga3 = gaView?.address3Level ?? formatGroupAddressByStyle(lk.address, "ThreeLevel");
+      const gaRec = project.getGroupAddressRecordInternal(lk.id, instId);
+      const gaView = gaRec?.ga;
+      const ga3 = gaRec?.address3Level ?? formatGroupAddressByStyle(lk.address, "ThreeLevel");
       if (gaView?.security === "On") hasSecureGa = true;
       if (gaView?.key) {
         try {
@@ -802,7 +804,7 @@ export async function programProjectDevice(
   let previousAbsoluteSegments: Map<string, Buffer> | undefined;
   let usedDifferentialSnapshot = false;
   if (options.useProjectLoadedImage !== false) {
-    const rawDev = project.getDevice(details.id, instId);
+    const rawDev = project.getDeviceRecordInternal(details.id, instId)?.device;
     if (rawDev?.loadedImage) {
       const decoded = decodeKnxTsLoadedImage(rawDev.loadedImage);
       if (decoded && decoded.applicationId === session.app.id) {
@@ -865,7 +867,7 @@ export async function programProjectDevice(
     if (details.name) {
       ipWrite.friendlyName = details.name;
     }
-    const inst = project.getInstallation(instId);
+    const inst = project.getInstallationRefInternal(instId);
     if (inst?.ipRoutingMulticastAddress) {
       ipWrite.routingMulticastAddress = inst.ipRoutingMulticastAddress;
     }
@@ -977,7 +979,7 @@ export async function programProjectAll(
   options: KnxBatchProgramOptions = {},
 ): Promise<KnxBatchProgramResult> {
   const startedAt = Date.now();
-  const inst = project.getInstallation(options.installationId);
+  const inst = project.getInstallationRefInternal(options.installationId);
   if (!inst) {
     throw new Error(`Installation "${options.installationId ?? "0"}" not found in project`);
   }
@@ -1103,7 +1105,7 @@ export async function programProjectAll(
 
     const devStartedAt = Date.now();
     try {
-      const devRaw = project.getDevice(dev.id, instId);
+      const devRaw = project.getDeviceRecordInternal(dev.id, instId)?.device;
       const programIp = options.programIpConfig || Boolean(options.programIpConfigOnIpDevices && devRaw?.ipConfig);
 
       const res = await programProjectDevice(project, dev.id, programmer, {

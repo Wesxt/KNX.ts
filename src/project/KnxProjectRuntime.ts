@@ -9,7 +9,7 @@ import { KnxDataSecure } from "../security/KnxDataSecure";
 import { parseKey16 } from "../security/KnxSecureKeys";
 import type { KnxProject } from "./KnxProject";
 import { formatGroupAddressByStyle, parseGroupAddressToInt } from "./KnxProjectXmlSerializer";
-import type { KnxSpace } from "./types";
+import type { GroupAddressStyle, KnxSpace } from "./types";
 
 // ============================================================================
 // Public Runtime Types (100% JSON-Serializable for REST/WebSocket/SCADA)
@@ -201,6 +201,14 @@ interface PendingReadWaiter {
   timer: NodeJS.Timeout;
 }
 
+interface GaHistoryRing {
+  items: KnxRuntimeTelegramEvent[];
+  nextIdx: number;
+  count: number;
+}
+
+const EMPTY_BUFFER = Buffer.alloc(0);
+
 // ============================================================================
 // KnxProjectRuntime
 // ============================================================================
@@ -242,8 +250,10 @@ export class KnxProjectRuntime extends EventEmitter {
   private readonly deviceByIa = new Map<string, KnxRuntimeDeviceRef>();
 
   private readonly liveStates = new Map<string, KnxRuntimeGaState>();
-  private readonly historyByGa = new Map<string, KnxRuntimeTelegramEvent[]>();
+  private readonly historyByGa = new Map<string, GaHistoryRing>();
   private readonly pendingReads = new Map<string, Set<PendingReadWaiter>>();
+  private cachedGroupAddressStyle: GroupAddressStyle = "ThreeLevel";
+  private cachedProjectName: string = "";
   private destroyed = false;
 
   private readonly boundOnIndication: (cemi: CEMIInstance) => void;
@@ -253,7 +263,7 @@ export class KnxProjectRuntime extends EventEmitter {
     this.project = project;
     this.service = service;
 
-    const inst = project.getInstallation(options.installationId);
+    const inst = project.getInstallationRefInternal(options.installationId);
     if (!inst) {
       throw new Error(`Installation "${options.installationId ?? "0"}" not found in project`);
     }
@@ -277,6 +287,8 @@ export class KnxProjectRuntime extends EventEmitter {
    * from the underlying `KnxProject`. Call after mutating the project at runtime.
    */
   public refreshProject(): void {
+    this.cachedGroupAddressStyle = this.project.getProjectStyleInternal();
+    this.cachedProjectName = this.project.getProjectNameInternal();
     this.gaBy3Level.clear();
     this.gaByFormatted.clear();
     this.gaByInt.clear();
@@ -304,7 +316,7 @@ export class KnxProjectRuntime extends EventEmitter {
 
     // 2. Index Spaces/Functions -> GroupAddressRefId for spacePath & functionName enrichment
     const gaLocationMap = new Map<string, { spacePath: string; functionName: string }>();
-    const walkSpaces = (spaces: KnxSpace[], trail: string[]) => {
+    const walkSpaces = (spaces: ReadonlyArray<KnxSpace>, trail: string[]) => {
       for (const sp of spaces) {
         const nextTrail = [...trail, sp.name || sp.id];
         const pathStr = nextTrail.join(" / ");
@@ -318,7 +330,8 @@ export class KnxProjectRuntime extends EventEmitter {
         walkSpaces(sp.spaces, nextTrail);
       }
     };
-    walkSpaces(this.project.getLocations(this.installationId), []);
+    const instRef = this.project.getInstallationRefInternal(this.installationId);
+    walkSpaces(instRef?.locations ?? [], []);
 
     // 3. Build single-pass Communication Matrix to get linked devices + fallback DPTs from ComObjects
     const matrix = this.project.getCommunicationMatrix({ installationId: this.installationId });
@@ -447,7 +460,7 @@ export class KnxProjectRuntime extends EventEmitter {
     const byName = this.gaByName.get(trimmed.toLowerCase());
     if (byName === "ambiguous") {
       throw new Error(
-        `Group Address name "${target}" is ambiguous in project "${this.project.getProjectInfo().name}"; use the Group Address (e.g. "1/0/1") or GA ID instead`,
+        `Group Address name "${target}" is ambiguous in project "${this.cachedProjectName}"; use the Group Address (e.g. "1/0/1") or GA ID instead`,
       );
     }
     if (byName) {
@@ -583,7 +596,16 @@ export class KnxProjectRuntime extends EventEmitter {
   public getHistory(target: string | number): KnxRuntimeTelegramEvent[] {
     try {
       const resolved = this.resolveTarget(target);
-      return [...(this.historyByGa.get(resolved.address3Level) ?? [])];
+      const ring = this.historyByGa.get(resolved.address3Level);
+      if (!ring || ring.count === 0) return [];
+      if (ring.count < this.maxHistoryPerGa) {
+        return ring.items.slice(0, ring.count);
+      }
+      const out = new Array<KnxRuntimeTelegramEvent>(ring.count);
+      for (let i = 0; i < ring.count; i++) {
+        out[i] = ring.items[(ring.nextIdx + i) % this.maxHistoryPerGa];
+      }
+      return out;
     } catch {
       return [];
     }
@@ -621,7 +643,7 @@ export class KnxProjectRuntime extends EventEmitter {
     }
 
     return {
-      projectName: this.project.getProjectInfo().name,
+      projectName: this.cachedProjectName,
       installationId: this.installationId,
       capturedAt: new Date().toISOString(),
       totalGroupAddresses: this.gaBy3Level.size,
@@ -686,17 +708,22 @@ export class KnxProjectRuntime extends EventEmitter {
       return;
     }
 
+    let meta = this.gaBy3Level.get(dest) ?? this.gaByFormatted.get(dest);
     let addrInt: number;
     let ga3Level: string;
-    try {
-      addrInt = parseGroupAddressToInt(dest);
-      ga3Level = formatGroupAddressByStyle(addrInt, "ThreeLevel");
-    } catch {
-      return;
+    if (meta !== undefined) {
+      addrInt = meta.address;
+      ga3Level = meta.address3Level;
+    } else {
+      try {
+        addrInt = parseGroupAddressToInt(dest);
+        ga3Level = formatGroupAddressByStyle(addrInt, "ThreeLevel");
+      } catch {
+        return;
+      }
+      meta = this.gaByInt.get(addrInt);
+      if (!meta && !this.emitUnknownGroupAddresses) return;
     }
-
-    const meta = this.gaByInt.get(addrInt);
-    if (!meta && !this.emitUnknownGroupAddresses) return;
 
     if (this.syncGlobalCache) {
       try {
@@ -707,10 +734,10 @@ export class KnxProjectRuntime extends EventEmitter {
     }
 
     const rawData: Buffer = Buffer.isBuffer(apdu?.data)
-      ? Buffer.from(apdu.data)
+      ? apdu.data
       : Buffer.isBuffer(tpdu?.data)
-        ? Buffer.from(tpdu.data)
-        : Buffer.alloc(0);
+        ? tpdu.data
+        : EMPTY_BUFFER;
 
     const decoded = kind === "read" ? {} : decodePayloadSafe(meta?.dpt, rawData);
     const sourceAddress: string = anyCemi.sourceAddress ?? "0.0.0";
@@ -722,7 +749,7 @@ export class KnxProjectRuntime extends EventEmitter {
       timestamp,
       groupAddress: ga3Level,
       groupAddressFormatted:
-        meta?.addressFormatted ?? formatGroupAddressByStyle(addrInt, this.project.getProjectInfo().groupAddressStyle),
+        meta?.addressFormatted ?? formatGroupAddressByStyle(addrInt, this.cachedGroupAddressStyle),
       groupAddressInt: addrInt,
       sourceAddress,
       knownInProject: Boolean(meta),
@@ -752,23 +779,29 @@ export class KnxProjectRuntime extends EventEmitter {
     }
 
     if (this.maxHistoryPerGa > 0) {
-      let hist = this.historyByGa.get(ga3Level);
-      if (!hist) {
-        hist = [];
-        this.historyByGa.set(ga3Level, hist);
+      let ring = this.historyByGa.get(ga3Level);
+      if (!ring) {
+        ring = { items: new Array<KnxRuntimeTelegramEvent>(this.maxHistoryPerGa), nextIdx: 0, count: 0 };
+        this.historyByGa.set(ga3Level, ring);
       }
-      hist.push(event);
-      if (hist.length > this.maxHistoryPerGa) {
-        hist.splice(0, hist.length - this.maxHistoryPerGa);
-      }
+      ring.items[ring.nextIdx] = event;
+      ring.nextIdx = (ring.nextIdx + 1) % this.maxHistoryPerGa;
+      if (ring.count < this.maxHistoryPerGa) ring.count++;
     }
 
     // Resolve any pending read() waiters
     const waiters = this.pendingReads.get(ga3Level);
     if (waiters && (kind === "response" || kind === "write")) {
-      for (const w of Array.from(waiters)) {
+      if (waiters.size === 1) {
+        const w = waiters.values().next().value!;
         if (kind === "response" || w.acceptWrite) {
           w.resolve(event);
+        }
+      } else {
+        for (const w of Array.from(waiters)) {
+          if (kind === "response" || w.acceptWrite) {
+            w.resolve(event);
+          }
         }
       }
     }

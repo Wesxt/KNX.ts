@@ -2,7 +2,7 @@ import { DPTNotFound } from "../../errors/DPTNotFound";
 import { KnxDataDecode } from "./KNXDataDecode";
 import { KnxDataEncoder } from "./KNXDataEncode";
 import { DptEnumeration, enumerationTable, VALUE_COMMAND } from "./KNXDataEnumerations";
-import { DPT_LAYOUTS, DptLayout } from "./KNXDataLayouts";
+import { DPT_LAYOUT_MAP, DptLayout } from "./KNXDataLayouts";
 import type { EnumerationFieldOf, EnumerationOf, FieldEnumerationOf } from "../../@types/types/Enumerations";
 
 /**
@@ -15,39 +15,75 @@ const FOUR_DIGIT_SUBTYPES: ReadonlySet<number> = new Set([
   221000, 221010, 251000, 301010,
 ]);
 
-export abstract class KNXData {
-  /**
-   * Separa un DPT (número o string tipo "1.001") en su tipo principal y su número interno: el DPT sin el punto
-   * (ej: "5.001" -> 5001, "20.1001" -> 201001). Devuelve null si no es un DPT.
-   */
-  private static parseDpt(dpt: unknown): { main: number; dptNum: number } | null {
-    if (typeof dpt === "string" && dpt.includes(".")) {
-      const [main, sub] = dpt.split(".").map((part) => parseInt(part, 10));
-      const dptNum = main * (sub >= 1000 ? 10000 : 1000) + sub;
-      if (Number.isNaN(dptNum)) return null;
-      // Un "201.001" tendría el número de 20.1001, y un "20.1100" el de 201.100
-      if (FOUR_DIGIT_SUBTYPES.has(dptNum) !== (sub >= 1000 && main < 100)) return null;
-      return { main, dptNum };
+const MAX_RESOLVE_CACHE_SIZE = 1024;
+const FROZEN_ENUMERATION_CACHE = new WeakMap<DptEnumeration, DptEnumeration>();
+
+let parsedMain = 0;
+let parsedDptNum = 0;
+
+function parseUintSlice(str: string, start: number, end: number): number {
+  if (start >= end) return NaN;
+  let val = 0;
+  for (let i = start; i < end; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 48 || code > 57) {
+      return parseInt(str.slice(start, end), 10);
     }
-    const dptNum = typeof dpt === "string" ? parseInt(dpt, 10) : dpt;
-    if (typeof dptNum !== "number" || Number.isNaN(dptNum)) return null;
-    if (dptNum < 1000) return { main: dptNum, dptNum };
-    const fourDigitSubtype = dptNum >= 1000000 || FOUR_DIGIT_SUBTYPES.has(dptNum);
-    return { main: Math.floor(dptNum / (fourDigitSubtype ? 10000 : 1000)), dptNum };
+    val = val * 10 + (code - 48);
+  }
+  return val;
+}
+
+function parseDptIntoLocals(dpt: unknown): boolean {
+  if (typeof dpt === "string") {
+    const dotIdx = dpt.indexOf(".");
+    if (dotIdx !== -1) {
+      const main = parseUintSlice(dpt, 0, dotIdx);
+      const sub = parseUintSlice(dpt, dotIdx + 1, dpt.length);
+      const dptNum = main * (sub >= 1000 ? 10000 : 1000) + sub;
+      if (Number.isNaN(dptNum)) return false;
+      // Un "201.001" tendría el número de 20.1001, y un "20.1100" el de 201.100
+      if (FOUR_DIGIT_SUBTYPES.has(dptNum) !== (sub >= 1000 && main < 100)) return false;
+      parsedMain = main;
+      parsedDptNum = dptNum;
+      return true;
+    }
+    const dptNum = parseUintSlice(dpt, 0, dpt.length);
+    if (Number.isNaN(dptNum)) return false;
+    parsedDptNum = dptNum;
+    if (dptNum < 1000) {
+      parsedMain = dptNum;
+    } else {
+      const fourDigitSubtype = dptNum >= 1000000 || FOUR_DIGIT_SUBTYPES.has(dptNum);
+      parsedMain = Math.floor(dptNum / (fourDigitSubtype ? 10000 : 1000));
+    }
+    return true;
   }
 
+  if (typeof dpt !== "number" || Number.isNaN(dpt)) return false;
+  parsedDptNum = dpt;
+  if (dpt < 1000) {
+    parsedMain = dpt;
+  } else {
+    const fourDigitSubtype = dpt >= 1000000 || FOUR_DIGIT_SUBTYPES.has(dpt);
+    parsedMain = Math.floor(dpt / (fourDigitSubtype ? 10000 : 1000));
+  }
+  return true;
+}
+
+export abstract class KNXData {
   /**
    * Normaliza el formato del DPT (número o string tipo "1.001") a su valor numérico interno.
    */
   protected static getDptNumber<T>(dpt: T) {
-    return this.parseDpt(dpt)?.dptNum ?? null;
+    return parseDptIntoLocals(dpt) ? parsedDptNum : null;
   }
 
   /**
    * Tipo principal de un DPT (ej: "9.001" -> 9).
    */
   protected static getMainDpt(dpt: unknown) {
-    return this.parseDpt(dpt)?.main ?? null;
+    return parseDptIntoLocals(dpt) ? parsedMain : null;
   }
 
   /**
@@ -55,10 +91,31 @@ export abstract class KNXData {
    * principal (ej: 9.001 -> 9).
    */
   protected static resolveDpt(dpt: unknown) {
-    const parsed = this.parseDpt(dpt);
-    if (parsed === null) return null;
+    const hasOwnCache = Object.hasOwn(this, "_resolveCache");
+    const cache = hasOwnCache ? ((this as unknown as { _resolveCache: Map<string | number, number> })._resolveCache) : undefined;
+    if (cache !== undefined && (typeof dpt === "string" || typeof dpt === "number")) {
+      const cached = cache.get(dpt);
+      if (cached !== undefined) return cached;
+    }
+
+    if (!parseDptIntoLocals(dpt)) return null;
+
+    if (Object.hasOwn(this, "_dptSet")) {
+      const dptSet = (this as unknown as { _dptSet: ReadonlySet<number> })._dptSet;
+      const resolved = !dptSet.has(parsedDptNum) && dptSet.has(parsedMain) ? parsedMain : parsedDptNum;
+      if (
+        cache !== undefined &&
+        (typeof dpt === "string" || typeof dpt === "number") &&
+        cache.size < MAX_RESOLVE_CACHE_SIZE &&
+        dptSet.has(resolved)
+      ) {
+        cache.set(dpt, resolved);
+      }
+      return resolved;
+    }
+
     const available: readonly number[] = (this as unknown as typeof KnxDataDecode | typeof KnxDataEncoder).dptEnum;
-    return !available.includes(parsed.dptNum) && available.includes(parsed.main) ? parsed.main : parsed.dptNum;
+    return !available.includes(parsedDptNum) && available.includes(parsedMain) ? parsedMain : parsedDptNum;
   }
 
   /**
@@ -82,21 +139,33 @@ export abstract class KNXData {
     let values: DptEnumeration | undefined;
     if (field === undefined) {
       values = enumerationTable(dptNum);
-    } else if (this.isKeyOf(DPT_LAYOUTS, dptNum)) {
-      values = this.fieldEnumeration(DPT_LAYOUTS[dptNum], field.split("."));
+    } else {
+      const layout = DPT_LAYOUT_MAP.get(dptNum);
+      if (layout !== undefined) {
+        values = this.fieldEnumeration(layout, field, 0);
+      }
     }
-    return values === undefined ? null : Object.freeze({ ...values });
+    if (values === undefined) return null;
+    let frozen = FROZEN_ENUMERATION_CACHE.get(values);
+    if (frozen === undefined) {
+      frozen = Object.freeze({ ...values });
+      FROZEN_ENUMERATION_CACHE.set(values, frozen);
+    }
+    return frozen;
   }
 
   /**
    * Enumeración del campo de un DPT compuesto, siguiendo la ruta por las estructuras anidadas.
    */
-  private static fieldEnumeration(layout: DptLayout<any>, [name, ...rest]: string[]): DptEnumeration | undefined {
+  private static fieldEnumeration(layout: DptLayout<any>, fieldPath: string, start: number): DptEnumeration | undefined {
+    const dotIdx = fieldPath.indexOf(".", start);
+    const hasRest = dotIdx !== -1;
+    const name = hasRest ? fieldPath.slice(start, dotIdx) : start === 0 ? fieldPath : fieldPath.slice(start);
     for (const field of layout.fields) {
-      if (field.kind === "group" && field.name === name && rest.length > 0) {
-        return this.fieldEnumeration(field.layout, rest);
+      if (field.kind === "group" && field.name === name && hasRest) {
+        return this.fieldEnumeration(field.layout, fieldPath, dotIdx + 1);
       }
-      if (rest.length > 0) continue;
+      if (hasRest) continue;
       if (field.kind === "enumeration" && field.name === name) return field.values;
       if (field.kind === "statusCommand" && name === "command") return VALUE_COMMAND;
     }

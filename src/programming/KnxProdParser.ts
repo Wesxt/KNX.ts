@@ -1,5 +1,6 @@
 import path from "node:path";
 import { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { ZipReader } from "./ZipReader";
 import {
   FlagSetting,
@@ -40,8 +41,56 @@ interface XmlCallbacks {
   onStartElement: (tag: string, attrs: Record<string, string>, selfClosing: boolean) => void;
   onEndElement: (tag: string) => void;
   onText?: (text: string) => void;
+  /** Optional guard returning true only when text content is currently needed (skips whitespace slicing). */
+  shouldReadText?: () => boolean;
   /** Optional fast-skip predicate: return true to ignore an entire subtree's children until matching end tag. */
   shouldSkipSubtree?: (tag: string, attrs: Record<string, string>) => boolean;
+}
+
+const DETACH_SCRATCH = Buffer.alloc(8192);
+
+function detachString(s: string): string {
+  if (s.length <= 2700) {
+    const bytes = DETACH_SCRATCH.write(s, 0, "utf8");
+    return DETACH_SCRATCH.toString("utf8", 0, bytes);
+  }
+  const byteLen = Buffer.byteLength(s, "utf8");
+  if (byteLen <= DETACH_SCRATCH.length) {
+    DETACH_SCRATCH.write(s, 0, "utf8");
+    return DETACH_SCRATCH.toString("utf8", 0, byteLen);
+  }
+  return Buffer.from(s, "utf8").toString("utf8");
+}
+
+function detachLdCtrlStep(tag: string, attrs: Record<string, string>): KnxLdCtrlStep {
+  const safeTag = tag.length >= 13 ? detachString(tag) : tag;
+  let hasLongKey = false;
+  for (const k in attrs) {
+    if (k.length >= 13) {
+      hasLongKey = true;
+      break;
+    }
+  }
+  if (!hasLongKey) {
+    return { tag: safeTag, attrs };
+  }
+  const safeAttrs: Record<string, string> = {};
+  for (const k in attrs) {
+    safeAttrs[k.length >= 13 ? detachString(k) : k] = attrs[k];
+  }
+  return { tag: safeTag, attrs: safeAttrs };
+}
+
+/**
+ * Detaches V8 SlicedString slices >= 13 chars extracted from large (>4 KB) XML chunks/strings
+ * so raw XML buffers can be reclaimed by GC instead of being pinned in heap.
+ */
+function detachSlice(s: string, start: number, end: number): string {
+  const sub = s.slice(start, end);
+  if (s.length > 4096 && sub.length >= 13) {
+    return detachString(sub);
+  }
+  return sub;
 }
 
 export function decodeXmlEntities(input: string): string {
@@ -70,11 +119,6 @@ export function decodeXmlEntities(input: string): string {
         return match;
     }
   });
-}
-
-function stripNamespacePrefix(rawTag: string): string {
-  const colon = rawTag.indexOf(":");
-  return colon === -1 ? rawTag : rawTag.slice(colon + 1);
 }
 
 /**
@@ -111,12 +155,18 @@ function parseTagAttributes(tagBody: string, startIdx: number, endIdx: number): 
       const valEnd = tagBody.indexOf(quote === 34 ? '"' : "'", valStart);
       if (valEnd === -1 || valEnd > endIdx) break;
       const rawVal = tagBody.slice(valStart, valEnd);
-      attrs[name] = rawVal.includes("&") ? decodeXmlEntities(rawVal) : rawVal;
+      if (rawVal.includes("&")) {
+        const decoded = decodeXmlEntities(rawVal);
+        attrs[name] =
+          decoded === rawVal && tagBody.length > 4096 && rawVal.length >= 13 ? detachString(rawVal) : decoded;
+      } else {
+        attrs[name] = tagBody.length > 4096 && rawVal.length >= 13 ? detachString(rawVal) : rawVal;
+      }
       i = valEnd + 1;
     } else {
       const valStart = i;
       while (i < endIdx && tagBody.charCodeAt(i) > 32) i++;
-      attrs[name] = tagBody.slice(valStart, i);
+      attrs[name] = detachSlice(tagBody, valStart, i);
     }
   }
 
@@ -139,57 +189,105 @@ async function parseXmlStream(stream: Readable, callbacks: XmlCallbacks): Promis
     while (pos < len) {
       // Fast-path when skipping an entire subtree (e.g. <Languages>...</Languages>)
       if (skipTag !== null) {
-        const lt = data.indexOf("<", pos);
-        if (lt === -1) {
-          return "";
+        const tagLen = skipTag.length;
+        const hit = data.indexOf(skipTag, pos);
+        if (hit === -1) {
+          if (isFinal) return "";
+          const keepFrom = Math.max(pos, len - (tagLen + 32));
+          return data.slice(keepFrom);
         }
-        const gt = data.indexOf(">", lt + 1);
+        const afterIdx = hit + tagLen;
+        if (afterIdx >= len) {
+          if (isFinal) return "";
+          return data.slice(Math.max(pos, hit - 32));
+        }
+        const afterCh = data.charCodeAt(afterIdx);
+        if (afterCh > 32 && afterCh !== 62 /* > */ && afterCh !== 47 /* / */) {
+          pos = hit + 1;
+          continue;
+        }
+        let tagStart = -1;
+        let isClosing = false;
+        if (hit >= 1 && data.charCodeAt(hit - 1) === 60 /* < */) {
+          tagStart = hit - 1;
+        } else if (hit >= 2 && data.charCodeAt(hit - 2) === 60 && data.charCodeAt(hit - 1) === 47 /* / */) {
+          tagStart = hit - 2;
+          isClosing = true;
+        } else if (hit >= 2 && data.charCodeAt(hit - 1) === 58 /* : */) {
+          let k = hit - 2;
+          while (
+            k >= pos &&
+            data.charCodeAt(k) > 32 &&
+            data.charCodeAt(k) !== 60 &&
+            data.charCodeAt(k) !== 62 &&
+            data.charCodeAt(k) !== 34 &&
+            data.charCodeAt(k) !== 39
+          ) {
+            k--;
+          }
+          if (k >= pos && data.charCodeAt(k) === 60) {
+            tagStart = k;
+            isClosing = data.charCodeAt(k + 1) === 47;
+          }
+        }
+        if (tagStart === -1) {
+          pos = hit + 1;
+          continue;
+        }
+        let gt = -1;
+        let quoteChar = 0;
+        for (let i = afterIdx; i < len; i++) {
+          const ch = data.charCodeAt(i);
+          if (quoteChar !== 0) {
+            if (ch === quoteChar) quoteChar = 0;
+          } else if (ch === 34 || ch === 39) {
+            quoteChar = ch;
+          } else if (ch === 62 /* > */) {
+            gt = i;
+            break;
+          }
+        }
         if (gt === -1) {
-          return data.slice(lt);
+          if (isFinal) return "";
+          return data.slice(tagStart);
         }
-        // Check if this tag is opening or closing the skipped tag name
-        const nextChar = data.charCodeAt(lt + 1);
-        if (nextChar === 47 /* / */) {
-          let endName = lt + 2;
-          while (endName < gt && data.charCodeAt(endName) > 32) endName++;
-          const closeName = stripNamespacePrefix(data.slice(lt + 2, endName));
-          if (closeName === skipTag) {
-            skipDepth--;
-            if (skipDepth === 0) {
-              skipTag = null;
-            }
+        if (isClosing) {
+          skipDepth--;
+          if (skipDepth === 0) {
+            skipTag = null;
           }
-        } else if (nextChar !== 33 /* ! */ && nextChar !== 63 /* ? */) {
-          const selfClosing = data.charCodeAt(gt - 1) === 47; /* / */
-          if (!selfClosing) {
-            let endName = lt + 1;
-            while (endName < gt && data.charCodeAt(endName) > 32 && data.charCodeAt(endName) !== 47) endName++;
-            const openName = stripNamespacePrefix(data.slice(lt + 1, endName));
-            if (openName === skipTag) {
-              skipDepth++;
-            }
-          }
+        } else if (data.charCodeAt(gt - 1) !== 47 /* / */) {
+          skipDepth++;
         }
         pos = gt + 1;
         continue;
       }
 
+      const wantsText = callbacks.onText !== undefined && (!callbacks.shouldReadText || callbacks.shouldReadText());
       const lt = data.indexOf("<", pos);
       if (lt === -1) {
-        if (callbacks.onText && pos < len) {
+        if (wantsText && pos < len) {
           // Keep tail safely if it ends with an incomplete entity like "&lt"
           const amp = data.lastIndexOf("&");
-          if (!isFinal && amp !== -1 && amp >= len - 12 && data.indexOf(";", amp) === -1) {
-            if (amp > pos) callbacks.onText(decodeXmlEntities(data.slice(pos, amp)));
+          if (!isFinal && amp >= pos && amp >= len - 12 && data.indexOf(";", amp) === -1) {
+            if (amp > pos) {
+              const raw = data.slice(pos, amp);
+              const decoded = raw.includes("&") ? decodeXmlEntities(raw) : raw;
+              callbacks.onText!(decoded === raw && len > 4096 && raw.length >= 13 ? detachString(raw) : decoded);
+            }
             return data.slice(amp);
           }
-          callbacks.onText(decodeXmlEntities(data.slice(pos)));
+          const raw = data.slice(pos);
+          const decoded = raw.includes("&") ? decodeXmlEntities(raw) : raw;
+          callbacks.onText!(decoded === raw && len > 4096 && raw.length >= 13 ? detachString(raw) : decoded);
         }
         return "";
       }
 
-      if (lt > pos && callbacks.onText) {
-        callbacks.onText(decodeXmlEntities(data.slice(pos, lt)));
+      if (lt > pos && wantsText) {
+        const raw = data.slice(pos, lt);
+        const decoded = raw.includes("&") ? decodeXmlEntities(raw) : raw;
+        callbacks.onText!(decoded === raw && len > 4096 && raw.length >= 13 ? detachString(raw) : decoded);
       }
 
       // Need at least 2 chars to identify tag type
@@ -210,8 +308,8 @@ async function parseXmlStream(stream: Readable, callbacks: XmlCallbacks): Promis
         if (data.startsWith("<![CDATA[", lt)) {
           const endCdata = data.indexOf("]]>", lt + 9);
           if (endCdata === -1) return data.slice(lt);
-          if (callbacks.onText) {
-            callbacks.onText(data.slice(lt + 9, endCdata));
+          if (wantsText) {
+            callbacks.onText!(detachSlice(data, lt + 9, endCdata));
           }
           pos = endCdata + 3;
           continue;
@@ -256,8 +354,14 @@ async function parseXmlStream(stream: Readable, callbacks: XmlCallbacks): Promis
       // Closing tag: </Name>
       if (c1 === 47 /* / */) {
         let nameEnd = lt + 2;
-        while (nameEnd < gt && data.charCodeAt(nameEnd) > 32) nameEnd++;
-        const tagName = stripNamespacePrefix(data.slice(lt + 2, nameEnd));
+        let tagStartIdx = nameEnd;
+        while (nameEnd < gt) {
+          const ch = data.charCodeAt(nameEnd);
+          if (ch <= 32) break;
+          if (ch === 58 /* : */ && tagStartIdx === lt + 2) tagStartIdx = nameEnd + 1;
+          nameEnd++;
+        }
+        const tagName = data.slice(tagStartIdx, nameEnd);
         callbacks.onEndElement(tagName);
         pos = gt + 1;
         continue;
@@ -265,18 +369,20 @@ async function parseXmlStream(stream: Readable, callbacks: XmlCallbacks): Promis
 
       // Start tag: <Name attr="val" ... /> or <Name ...>
       let nameEnd = lt + 1;
+      let tagStartIdx = nameEnd;
       while (nameEnd < gt) {
         const ch = data.charCodeAt(nameEnd);
         if (ch <= 32 || ch === 47 /* / */) break;
+        if (ch === 58 /* : */ && tagStartIdx === lt + 1) tagStartIdx = nameEnd + 1;
         nameEnd++;
       }
-      const tagName = stripNamespacePrefix(data.slice(lt + 1, nameEnd));
+      const tagName = data.slice(tagStartIdx, nameEnd);
       const selfClosing = data.charCodeAt(gt - 1) === 47; /* / */
       const attrEnd = selfClosing ? gt - 1 : gt;
       const attrs = nameEnd < attrEnd ? parseTagAttributes(data, nameEnd, attrEnd) : {};
 
       if (!selfClosing && callbacks.shouldSkipSubtree && callbacks.shouldSkipSubtree(tagName, attrs)) {
-        skipTag = tagName;
+        skipTag = len > 4096 && tagName.length >= 13 ? detachString(tagName) : tagName;
         skipDepth = 1;
         pos = gt + 1;
         continue;
@@ -293,9 +399,11 @@ async function parseXmlStream(stream: Readable, callbacks: XmlCallbacks): Promis
     return "";
   };
 
+  const decoder = new StringDecoder("utf8");
   let firstChunk = true;
   for await (const rawChunk of stream) {
-    let text = typeof rawChunk === "string" ? rawChunk : (rawChunk as Buffer).toString("utf8");
+    let text = typeof rawChunk === "string" ? rawChunk : decoder.write(rawChunk as Buffer);
+    if (!text) continue;
     if (firstChunk) {
       firstChunk = false;
       if (text.charCodeAt(0) === 0xfeff) {
@@ -303,6 +411,10 @@ async function parseXmlStream(stream: Readable, callbacks: XmlCallbacks): Promis
       }
     }
     leftover = processBuffer(leftover + text, false);
+  }
+  const rem = decoder.end();
+  if (rem) {
+    leftover += rem;
   }
   if (leftover.length > 0) {
     processBuffer(leftover, true);
@@ -318,36 +430,82 @@ function parseXmlStringSync(xml: string, callbacks: XmlCallbacks): void {
 
   while (pos < len) {
     if (skipTag !== null) {
-      const lt = clean.indexOf("<", pos);
-      if (lt === -1) break;
-      const gt = clean.indexOf(">", lt + 1);
+      const tagLen = skipTag.length;
+      const hit = clean.indexOf(skipTag, pos);
+      if (hit === -1) break;
+      const afterIdx = hit + tagLen;
+      if (afterIdx >= len) break;
+      const afterCh = clean.charCodeAt(afterIdx);
+      if (afterCh > 32 && afterCh !== 62 /* > */ && afterCh !== 47 /* / */) {
+        pos = hit + 1;
+        continue;
+      }
+      let tagStart = -1;
+      let isClosing = false;
+      if (hit >= 1 && clean.charCodeAt(hit - 1) === 60 /* < */) {
+        tagStart = hit - 1;
+      } else if (hit >= 2 && clean.charCodeAt(hit - 2) === 60 && clean.charCodeAt(hit - 1) === 47 /* / */) {
+        tagStart = hit - 2;
+        isClosing = true;
+      } else if (hit >= 2 && clean.charCodeAt(hit - 1) === 58 /* : */) {
+        let k = hit - 2;
+        while (
+          k >= pos &&
+          clean.charCodeAt(k) > 32 &&
+          clean.charCodeAt(k) !== 60 &&
+          clean.charCodeAt(k) !== 62 &&
+          clean.charCodeAt(k) !== 34 &&
+          clean.charCodeAt(k) !== 39
+        ) {
+          k--;
+        }
+        if (k >= pos && clean.charCodeAt(k) === 60) {
+          tagStart = k;
+          isClosing = clean.charCodeAt(k + 1) === 47;
+        }
+      }
+      if (tagStart === -1) {
+        pos = hit + 1;
+        continue;
+      }
+      let gt = -1;
+      let quoteChar = 0;
+      for (let i = afterIdx; i < len; i++) {
+        const ch = clean.charCodeAt(i);
+        if (quoteChar !== 0) {
+          if (ch === quoteChar) quoteChar = 0;
+        } else if (ch === 34 || ch === 39) {
+          quoteChar = ch;
+        } else if (ch === 62 /* > */) {
+          gt = i;
+          break;
+        }
+      }
       if (gt === -1) break;
-      const c1 = clean.charCodeAt(lt + 1);
-      if (c1 === 47) {
-        let nameEnd = lt + 2;
-        while (nameEnd < gt && clean.charCodeAt(nameEnd) > 32) nameEnd++;
-        if (stripNamespacePrefix(clean.slice(lt + 2, nameEnd)) === skipTag) {
-          skipDepth--;
-          if (skipDepth === 0) skipTag = null;
-        }
-      } else if (c1 !== 33 && c1 !== 63 && clean.charCodeAt(gt - 1) !== 47) {
-        let nameEnd = lt + 1;
-        while (nameEnd < gt && clean.charCodeAt(nameEnd) > 32 && clean.charCodeAt(nameEnd) !== 47) nameEnd++;
-        if (stripNamespacePrefix(clean.slice(lt + 1, nameEnd)) === skipTag) {
-          skipDepth++;
-        }
+      if (isClosing) {
+        skipDepth--;
+        if (skipDepth === 0) skipTag = null;
+      } else if (clean.charCodeAt(gt - 1) !== 47) {
+        skipDepth++;
       }
       pos = gt + 1;
       continue;
     }
 
+    const wantsText = callbacks.onText !== undefined && (!callbacks.shouldReadText || callbacks.shouldReadText());
     const lt = clean.indexOf("<", pos);
     if (lt === -1) {
-      if (callbacks.onText && pos < len) callbacks.onText(decodeXmlEntities(clean.slice(pos)));
+      if (wantsText && pos < len) {
+        const raw = clean.slice(pos);
+        const decoded = raw.includes("&") ? decodeXmlEntities(raw) : raw;
+        callbacks.onText!(decoded === raw && len > 4096 && raw.length >= 13 ? detachString(raw) : decoded);
+      }
       break;
     }
-    if (lt > pos && callbacks.onText) {
-      callbacks.onText(decodeXmlEntities(clean.slice(pos, lt)));
+    if (lt > pos && wantsText) {
+      const raw = clean.slice(pos, lt);
+      const decoded = raw.includes("&") ? decodeXmlEntities(raw) : raw;
+      callbacks.onText!(decoded === raw && len > 4096 && raw.length >= 13 ? detachString(raw) : decoded);
     }
     const c1 = clean.charCodeAt(lt + 1);
     if (c1 === 33) {
@@ -358,7 +516,7 @@ function parseXmlStringSync(xml: string, callbacks: XmlCallbacks): void {
       }
       if (clean.startsWith("<![CDATA[", lt)) {
         const end = clean.indexOf("]]>", lt + 9);
-        if (end !== -1 && callbacks.onText) callbacks.onText(clean.slice(lt + 9, end));
+        if (end !== -1 && wantsText) callbacks.onText!(detachSlice(clean, lt + 9, end));
         pos = end === -1 ? len : end + 3;
         continue;
       }
@@ -389,21 +547,33 @@ function parseXmlStringSync(xml: string, callbacks: XmlCallbacks): void {
 
     if (c1 === 47) {
       let nameEnd = lt + 2;
-      while (nameEnd < gt && clean.charCodeAt(nameEnd) > 32) nameEnd++;
-      callbacks.onEndElement(stripNamespacePrefix(clean.slice(lt + 2, nameEnd)));
+      let tagStartIdx = nameEnd;
+      while (nameEnd < gt) {
+        const ch = clean.charCodeAt(nameEnd);
+        if (ch <= 32) break;
+        if (ch === 58 /* : */ && tagStartIdx === lt + 2) tagStartIdx = nameEnd + 1;
+        nameEnd++;
+      }
+      callbacks.onEndElement(clean.slice(tagStartIdx, nameEnd));
       pos = gt + 1;
       continue;
     }
 
     let nameEnd = lt + 1;
-    while (nameEnd < gt && clean.charCodeAt(nameEnd) > 32 && clean.charCodeAt(nameEnd) !== 47) nameEnd++;
-    const tagName = stripNamespacePrefix(clean.slice(lt + 1, nameEnd));
+    let tagStartIdx = nameEnd;
+    while (nameEnd < gt) {
+      const ch = clean.charCodeAt(nameEnd);
+      if (ch <= 32 || ch === 47) break;
+      if (ch === 58 /* : */ && tagStartIdx === lt + 1) tagStartIdx = nameEnd + 1;
+      nameEnd++;
+    }
+    const tagName = clean.slice(tagStartIdx, nameEnd);
     const selfClosing = clean.charCodeAt(gt - 1) === 47;
     const attrEnd = selfClosing ? gt - 1 : gt;
     const attrs = nameEnd < attrEnd ? parseTagAttributes(clean, nameEnd, attrEnd) : {};
 
     if (!selfClosing && callbacks.shouldSkipSubtree && callbacks.shouldSkipSubtree(tagName, attrs)) {
-      skipTag = tagName;
+      skipTag = len > 4096 && tagName.length >= 13 ? detachString(tagName) : tagName;
       skipDepth = 1;
       pos = gt + 1;
       continue;
@@ -625,7 +795,7 @@ export function parseKnxMasterMaskVersions(masterXml: string): Map<string, KnxMa
         };
         currentMv.procedures.push(currentProcedure);
       } else if (currentProcedure && tag.startsWith("LdCtrl")) {
-        currentProcedure.steps.push({ tag, attrs });
+        currentProcedure.steps.push(detachLdCtrlStep(tag, attrs));
       }
     },
     onEndElement(tag) {
@@ -1178,13 +1348,21 @@ export async function parseApplicationProgramStream(
           tag === "ParameterBlock" ||
           tag === "ComObjectParameterBlock"
         ) {
+          const safeTag =
+            tag === "Channel"
+              ? "Channel"
+              : tag === "ChannelIndependentBlock"
+                ? "ChannelIndependentBlock"
+                : tag === "ParameterBlock"
+                  ? "ParameterBlock"
+                  : "ComObjectParameterBlock";
           const layout =
             attrs.Layout === "Grid" || attrs.Layout === "Table" || attrs.Layout === "List"
               ? attrs.Layout
               : undefined;
           const container: Extract<KnxDynamicNode, { type: "Container" }> = {
             type: "Container",
-            tag,
+            tag: safeTag,
             id: attrs.Id,
             name: attrs.Name,
             text: attrs.Text,
@@ -1196,7 +1374,7 @@ export async function parseApplicationProgramStream(
             children: [],
           };
           pushDynChild(container);
-          dynStack.push({ kind: "Container", tag, node: container });
+          dynStack.push({ kind: "Container", tag: safeTag, node: container });
         }
         return;
       }
@@ -1638,8 +1816,7 @@ export async function parseApplicationProgramStream(
         return;
       }
       if (currentLoadProc && tag.startsWith("LdCtrl")) {
-        const step: KnxLdCtrlStep = { tag, attrs };
-        currentLoadProc.steps.push(step);
+        currentLoadProc.steps.push(detachLdCtrlStep(tag, attrs));
         return;
       }
 
@@ -1649,6 +1826,13 @@ export async function parseApplicationProgramStream(
         scriptChunks = [];
         return;
       }
+    },
+    shouldReadText() {
+      return (
+        (currentSegment !== null && (currentSegmentChild === "Data" || currentSegmentChild === "Mask")) ||
+        (currentCalc !== null && (currentCalcSection === "LR" || currentCalcSection === "RL")) ||
+        inScript
+      );
     },
     onText(text) {
       if (currentSegment && currentSegmentChild === "Data") {
@@ -1706,8 +1890,8 @@ export async function parseApplicationProgramStream(
       if (currentSegment && (tag === "RelativeSegment" || tag === "AbsoluteSegment")) {
         const a = currentSegment.attrs;
         const size = parseIntOpt(a.Size) ?? 0;
-        const rawDataStr = currentSegment.dataChunks.join("").replace(/\s+/g, "");
-        const rawMaskStr = currentSegment.maskChunks.join("").replace(/\s+/g, "");
+        const rawDataStr = currentSegment.dataChunks.join("");
+        const rawMaskStr = currentSegment.maskChunks.join("");
         let dataBuf = rawDataStr.length > 0 ? Buffer.from(rawDataStr, "base64") : Buffer.alloc(size);
         if (size > 0 && dataBuf.length < size) {
           const padded = Buffer.alloc(size);
@@ -1716,11 +1900,14 @@ export async function parseApplicationProgramStream(
         }
         let maskBuf: Buffer | undefined;
         if (rawMaskStr.length > 0) {
-          maskBuf = Buffer.from(rawMaskStr, "base64");
-          if (size > 0 && maskBuf.length < size) {
-            const padded = Buffer.alloc(size);
-            maskBuf.copy(padded, 0);
-            maskBuf = padded;
+          const decodedMask = Buffer.from(rawMaskStr, "base64");
+          if (decodedMask.length > 0) {
+            maskBuf = decodedMask;
+            if (size > 0 && maskBuf.length < size) {
+              const padded = Buffer.alloc(size);
+              maskBuf.copy(padded, 0);
+              maskBuf = padded;
+            }
           }
         }
         const seg: KnxCodeSegment = {
@@ -1890,13 +2077,32 @@ export class KnxProdParser {
       "M-0000";
     const manufacturerId = firstApp?.manufacturerId ?? parseManufacturerId(mfrRefId);
 
+    const baggageById = new Map<string, KnxProdBaggageEntry>();
+    const baggageByPathLower = new Map<string, KnxProdBaggageEntry>();
+    const baggageByNameLower = new Map<string, KnxProdBaggageEntry>();
+    for (const bg of baggages) {
+      if (!baggageById.has(bg.id)) baggageById.set(bg.id, bg);
+      const pathLower = bg.zipEntryPath.toLowerCase();
+      if (!baggageByPathLower.has(pathLower)) baggageByPathLower.set(pathLower, bg);
+      const nameLower = bg.name.toLowerCase();
+      if (!baggageByNameLower.has(nameLower)) baggageByNameLower.set(nameLower, bg);
+    }
+
+    const rawBaggageByPathLower = new Map<string, string>();
+    const rawBaggageByBaseLower = new Map<string, string>();
+    for (const e of entries) {
+      const lower = e.fileName.toLowerCase();
+      if (lower.includes("/baggages/")) {
+        if (!rawBaggageByPathLower.has(lower)) rawBaggageByPathLower.set(lower, e.fileName);
+        const baseLower = path.basename(e.fileName).toLowerCase();
+        if (!rawBaggageByBaseLower.has(baseLower)) rawBaggageByBaseLower.set(baseLower, e.fileName);
+      }
+    }
+
     const readBaggage = (refIdOrName: string): KnxExtractedBaggage | undefined => {
       const q = refIdOrName.trim();
       const qLower = q.toLowerCase();
-      const meta =
-        baggages.find((b) => b.id === q) ??
-        baggages.find((b) => b.zipEntryPath.toLowerCase() === qLower) ??
-        baggages.find((b) => b.name.toLowerCase() === qLower);
+      const meta = baggageById.get(q) ?? baggageByPathLower.get(qLower) ?? baggageByNameLower.get(qLower);
       if (meta) {
         const hit = entrySizeByPathLower.get(meta.zipEntryPath.toLowerCase());
         if (!hit) return undefined;
@@ -1909,21 +2115,17 @@ export class KnxProdParser {
         };
       }
       // Fallback: match raw ZIP path under Baggages/
-      const rawHit = entries.find(
-        (e) =>
-          e.fileName.toLowerCase().includes("/baggages/") &&
-          (e.fileName.toLowerCase() === qLower || path.basename(e.fileName).toLowerCase() === qLower),
-      );
-      if (!rawHit) return undefined;
-      const buf = zip.readEntryBuffer(rawHit.fileName);
-      const fname = path.basename(rawHit.fileName);
+      const rawHitFileName = rawBaggageByPathLower.get(qLower) ?? rawBaggageByBaseLower.get(qLower);
+      if (!rawHitFileName) return undefined;
+      const buf = zip.readEntryBuffer(rawHitFileName);
+      const fname = path.basename(rawHitFileName);
       return {
         id: q,
         manufacturerId: mfrRefId,
-        targetPath: path.dirname(rawHit.fileName),
+        targetPath: path.dirname(rawHitFileName),
         name: fname,
         filename: fname,
-        zipEntryPath: rawHit.fileName,
+        zipEntryPath: rawHitFileName,
         mimeType: guessMimeTypeFromFilename(fname),
         size: buf.length,
         buffer: buf,

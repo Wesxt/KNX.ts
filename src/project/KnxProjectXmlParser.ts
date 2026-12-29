@@ -46,13 +46,27 @@ interface RawXmlToken {
   text: string;
 }
 
-function stripPrefix(raw: string): string {
-  const idx = raw.indexOf(":");
-  return idx === -1 ? raw : raw.slice(idx + 1);
+const DETACH_SCRATCH = Buffer.alloc(32768);
+
+function detachString(s: string): string {
+  if (s.length <= 8192) {
+    const bytes = DETACH_SCRATCH.write(s, 0, "utf8");
+    return DETACH_SCRATCH.toString("utf8", 0, bytes);
+  }
+  return Buffer.from(s, "utf8").toString("utf8");
+}
+
+function detachSlice(src: string, start: number, end: number): string {
+  const sub = src.slice(start, end);
+  if (src.length > 4096 && sub.length >= 13) {
+    return detachString(sub);
+  }
+  return sub;
 }
 
 function parseAttributesFast(src: string, start: number, end: number): Record<string, string> {
   const attrs: Record<string, string> = {};
+  const srcLen = src.length;
   let i = start;
   while (i < end) {
     while (i < end && src.charCodeAt(i) <= 32) i++;
@@ -76,12 +90,17 @@ function parseAttributesFast(src: string, start: number, end: number): Record<st
       const valEnd = src.indexOf(q === 34 ? '"' : "'", valStart);
       if (valEnd === -1 || valEnd > end) break;
       const rawVal = src.slice(valStart, valEnd);
-      attrs[name] = rawVal.includes("&") ? decodeXmlEntities(rawVal) : rawVal;
+      if (rawVal.includes("&")) {
+        const decoded = decodeXmlEntities(rawVal);
+        attrs[name] = decoded === rawVal && srcLen > 4096 && rawVal.length >= 13 ? detachString(rawVal) : decoded;
+      } else {
+        attrs[name] = srcLen > 4096 && rawVal.length >= 13 ? detachString(rawVal) : rawVal;
+      }
       i = valEnd + 1;
     } else {
       const valStart = i;
       while (i < end && src.charCodeAt(i) > 32) i++;
-      attrs[name] = src.slice(valStart, i);
+      attrs[name] = detachSlice(src, valStart, i);
     }
   }
   return attrs;
@@ -98,6 +117,8 @@ interface ScanXmlOptions {
   ) => void | "skip" | "capture";
   onEnd?: (tag: string, startPos: number, endPos: number) => void;
   onText?: (text: string) => void;
+  /** Optional guard returning true only when text content is currently needed (skips whitespace slicing). */
+  wantsText?: () => boolean;
   onCapturedRaw?: (tag: string, rawXml: string) => void;
 }
 
@@ -116,7 +137,72 @@ export function scanXmlSync(xml: string, opts: ScanXmlOptions): void {
   let bypassStartPos = 0;
 
   while (pos < len) {
-    if (bypassMode !== null) {
+    if (bypassMode === "skip") {
+      const tagLen = bypassTag.length;
+      const hit = clean.indexOf(bypassTag, pos);
+      if (hit === -1) break;
+      const afterIdx = hit + tagLen;
+      if (afterIdx >= len) break;
+      const afterCh = clean.charCodeAt(afterIdx);
+      if (afterCh > 32 && afterCh !== 62 /* > */ && afterCh !== 47 /* / */) {
+        pos = hit + 1;
+        continue;
+      }
+      let tagStart = -1;
+      let isClosing = false;
+      if (hit >= 1 && clean.charCodeAt(hit - 1) === 60 /* < */) {
+        tagStart = hit - 1;
+      } else if (hit >= 2 && clean.charCodeAt(hit - 2) === 60 && clean.charCodeAt(hit - 1) === 47 /* / */) {
+        tagStart = hit - 2;
+        isClosing = true;
+      } else if (hit >= 2 && clean.charCodeAt(hit - 1) === 58 /* : */) {
+        let k = hit - 2;
+        while (
+          k >= pos &&
+          clean.charCodeAt(k) > 32 &&
+          clean.charCodeAt(k) !== 60 &&
+          clean.charCodeAt(k) !== 62 &&
+          clean.charCodeAt(k) !== 34 &&
+          clean.charCodeAt(k) !== 39
+        ) {
+          k--;
+        }
+        if (k >= pos && clean.charCodeAt(k) === 60) {
+          tagStart = k;
+          isClosing = clean.charCodeAt(k + 1) === 47;
+        }
+      }
+      if (tagStart === -1) {
+        pos = hit + 1;
+        continue;
+      }
+      let gt = -1;
+      let q = 0;
+      for (let i = afterIdx; i < len; i++) {
+        const ch = clean.charCodeAt(i);
+        if (q !== 0) {
+          if (ch === q) q = 0;
+        } else if (ch === 34 || ch === 39) {
+          q = ch;
+        } else if (ch === 62) {
+          gt = i;
+          break;
+        }
+      }
+      if (gt === -1) break;
+      if (isClosing) {
+        bypassDepth--;
+        if (bypassDepth === 0) {
+          bypassMode = null;
+        }
+      } else if (clean.charCodeAt(gt - 1) !== 47) {
+        bypassDepth++;
+      }
+      pos = gt + 1;
+      continue;
+    }
+
+    if (bypassMode === "capture") {
       const lt = clean.indexOf("<", pos);
       if (lt === -1) break;
       const c1 = clean.charCodeAt(lt + 1);
@@ -157,23 +243,34 @@ export function scanXmlSync(xml: string, opts: ScanXmlOptions): void {
       if (gt === -1) break;
 
       if (c1 === 47) {
-        let nameEnd = lt + 2;
-        while (nameEnd < gt && clean.charCodeAt(nameEnd) > 32) nameEnd++;
-        if (stripPrefix(clean.slice(lt + 2, nameEnd)) === bypassTag) {
+        let tStart = lt + 2;
+        let nameEnd = tStart;
+        while (nameEnd < gt) {
+          const ch = clean.charCodeAt(nameEnd);
+          if (ch <= 32) break;
+          if (ch === 58 /* : */) tStart = nameEnd + 1;
+          nameEnd++;
+        }
+        if (nameEnd - tStart === bypassTag.length && clean.startsWith(bypassTag, tStart)) {
           bypassDepth--;
           if (bypassDepth === 0) {
-            const mode = bypassMode;
             const tag = bypassTag;
             bypassMode = null;
-            if (mode === "capture" && opts.onCapturedRaw) {
-              opts.onCapturedRaw(tag, clean.slice(bypassStartPos, gt + 1));
+            if (opts.onCapturedRaw) {
+              opts.onCapturedRaw(tag, detachSlice(clean, bypassStartPos, gt + 1));
             }
           }
         }
       } else if (clean.charCodeAt(gt - 1) !== 47) {
-        let nameEnd = lt + 1;
-        while (nameEnd < gt && clean.charCodeAt(nameEnd) > 32 && clean.charCodeAt(nameEnd) !== 47) nameEnd++;
-        if (stripPrefix(clean.slice(lt + 1, nameEnd)) === bypassTag) {
+        let tStart = lt + 1;
+        let nameEnd = tStart;
+        while (nameEnd < gt) {
+          const ch = clean.charCodeAt(nameEnd);
+          if (ch <= 32 || ch === 47) break;
+          if (ch === 58 /* : */) tStart = nameEnd + 1;
+          nameEnd++;
+        }
+        if (nameEnd - tStart === bypassTag.length && clean.startsWith(bypassTag, tStart)) {
           bypassDepth++;
         }
       }
@@ -181,18 +278,21 @@ export function scanXmlSync(xml: string, opts: ScanXmlOptions): void {
       continue;
     }
 
+    const wantsText = opts.onText !== undefined && (opts.wantsText === undefined || opts.wantsText());
     const lt = clean.indexOf("<", pos);
     if (lt === -1) {
-      if (opts.onText && pos < len) {
-        const txt = clean.slice(pos);
-        opts.onText(txt.includes("&") ? decodeXmlEntities(txt) : txt);
+      if (wantsText && pos < len) {
+        const raw = clean.slice(pos);
+        const decoded = raw.includes("&") ? decodeXmlEntities(raw) : raw;
+        opts.onText!(decoded === raw && len > 4096 && raw.length >= 13 ? detachString(raw) : decoded);
       }
       break;
     }
 
-    if (lt > pos && opts.onText) {
-      const txt = clean.slice(pos, lt);
-      opts.onText(txt.includes("&") ? decodeXmlEntities(txt) : txt);
+    if (lt > pos && wantsText) {
+      const raw = clean.slice(pos, lt);
+      const decoded = raw.includes("&") ? decodeXmlEntities(raw) : raw;
+      opts.onText!(decoded === raw && len > 4096 && raw.length >= 13 ? detachString(raw) : decoded);
     }
 
     const c1 = clean.charCodeAt(lt + 1);
@@ -204,7 +304,7 @@ export function scanXmlSync(xml: string, opts: ScanXmlOptions): void {
       }
       if (clean.startsWith("<![CDATA[", lt)) {
         const end = clean.indexOf("]]>", lt + 9);
-        if (end !== -1 && opts.onText) opts.onText(clean.slice(lt + 9, end));
+        if (end !== -1 && wantsText) opts.onText!(detachSlice(clean, lt + 9, end));
         pos = end === -1 ? len : end + 3;
         continue;
       }
@@ -234,17 +334,30 @@ export function scanXmlSync(xml: string, opts: ScanXmlOptions): void {
     if (gt === -1) break;
 
     if (c1 === 47) {
-      let nameEnd = lt + 2;
-      while (nameEnd < gt && clean.charCodeAt(nameEnd) > 32) nameEnd++;
-      const tag = stripPrefix(clean.slice(lt + 2, nameEnd));
-      opts.onEnd?.(tag, lt, gt + 1);
+      let tStart = lt + 2;
+      let nameEnd = tStart;
+      while (nameEnd < gt) {
+        const ch = clean.charCodeAt(nameEnd);
+        if (ch <= 32) break;
+        if (ch === 58 /* : */) tStart = nameEnd + 1;
+        nameEnd++;
+      }
+      if (opts.onEnd) {
+        opts.onEnd(clean.slice(tStart, nameEnd), lt, gt + 1);
+      }
       pos = gt + 1;
       continue;
     }
 
-    let nameEnd = lt + 1;
-    while (nameEnd < gt && clean.charCodeAt(nameEnd) > 32 && clean.charCodeAt(nameEnd) !== 47) nameEnd++;
-    const tag = stripPrefix(clean.slice(lt + 1, nameEnd));
+    let tStart = lt + 1;
+    let nameEnd = tStart;
+    while (nameEnd < gt) {
+      const ch = clean.charCodeAt(nameEnd);
+      if (ch <= 32 || ch === 47 /* / */) break;
+      if (ch === 58 /* : */) tStart = nameEnd + 1;
+      nameEnd++;
+    }
+    const tag = clean.slice(tStart, nameEnd);
     const selfClosing = clean.charCodeAt(gt - 1) === 47;
     const attrEnd = selfClosing ? gt - 1 : gt;
     const attrs = nameEnd < attrEnd ? parseAttributesFast(clean, nameEnd, attrEnd) : {};
@@ -258,7 +371,7 @@ export function scanXmlSync(xml: string, opts: ScanXmlOptions): void {
       }
     } else if (action === "capture") {
       if (selfClosing) {
-        opts.onCapturedRaw?.(tag, clean.slice(lt, gt + 1));
+        opts.onCapturedRaw?.(tag, detachSlice(clean, lt, gt + 1));
       } else {
         bypassMode = "capture";
         bypassTag = tag;
@@ -308,10 +421,11 @@ function optPriority(val?: string): GroupObjectPriority | undefined {
 
 function collectExtraAttrs(attrs: Record<string, string>, known: Set<string>): Record<string, string> | undefined {
   let extras: Record<string, string> | undefined;
-  for (const [k, v] of Object.entries(attrs)) {
+  for (const k in attrs) {
     if (!known.has(k)) {
       if (!extras) extras = {};
-      extras[k] = v;
+      const key = k.length >= 13 ? detachString(k) : k;
+      extras[key] = attrs[k];
     }
   }
   return extras;
@@ -405,34 +519,6 @@ export function parseKnxMasterData(masterXml: string, language?: string): KnxMas
 
   scanXmlSync(masterXml, {
     onStart(tag, attrs) {
-      if (tag === "KNX") {
-        data.schemaVersion = extractSchemaVersionFromXmlns(attrs.xmlns);
-        return;
-      }
-      if (tag === "MasterData") {
-        data.version = optInt(attrs.Version);
-        return;
-      }
-      // Skip large sections not needed for project model (MaskVersions are parsed on demand via KnxProdParser)
-      if (
-        tag === "MaskVersions" ||
-        tag === "InterfaceObjectTypes" ||
-        tag === "InterfaceObjectProperties" ||
-        tag === "PropertyDataTypes" ||
-        tag === "FunctionalBlocks" ||
-        tag === "ProductLanguages" ||
-        tag === "DatapointRoles"
-      ) {
-        return "skip";
-      }
-      if (tag === "Language") {
-        if (!language || attrs.Identifier !== language) return "skip";
-        return;
-      }
-      if (tag === "TranslationElement" && attrs.RefId) {
-        currentTranslationRefId = attrs.RefId;
-        return;
-      }
       if (tag === "Translation" && currentTranslationRefId && attrs.AttributeName) {
         let map = translations.get(currentTranslationRefId);
         if (!map) {
@@ -442,19 +528,8 @@ export function parseKnxMasterData(masterXml: string, language?: string): KnxMas
         map[attrs.AttributeName] = attrs.Text ?? "";
         return;
       }
-
-      if (tag === "DatapointType" && attrs.Id) {
-        const dpt: KnxMasterDatapointType = {
-          id: attrs.Id,
-          number: optInt(attrs.Number) ?? 0,
-          name: attrs.Name ?? attrs.Id,
-          text: attrs.Text ?? "",
-          sizeInBit: optInt(attrs.SizeInBit) ?? 0,
-          pdt: attrs.PDT,
-          subtypes: [],
-        };
-        data.datapointTypes[dpt.id] = dpt;
-        currentDpt = dpt;
+      if (tag === "TranslationElement" && attrs.RefId) {
+        currentTranslationRefId = attrs.RefId;
         return;
       }
       if (tag === "DatapointSubtype" && attrs.Id && currentDpt) {
@@ -474,14 +549,34 @@ export function parseKnxMasterData(masterXml: string, language?: string): KnxMas
         data.datapointSubtypes[sub.id] = sub;
         return;
       }
-      if (tag === "MediumType" && attrs.Id) {
-        data.mediumTypes[attrs.Id] = {
+      if (tag === "Language") {
+        if (!language || attrs.Identifier !== language) return "skip";
+        return;
+      }
+      // Skip large sections not needed for project model (MaskVersions are parsed on demand via KnxProdParser)
+      if (
+        tag === "MaskVersions" ||
+        tag === "InterfaceObjectTypes" ||
+        tag === "InterfaceObjectProperties" ||
+        tag === "PropertyDataTypes" ||
+        tag === "FunctionalBlocks" ||
+        tag === "ProductLanguages" ||
+        tag === "DatapointRoles"
+      ) {
+        return "skip";
+      }
+      if (tag === "DatapointType" && attrs.Id) {
+        const dpt: KnxMasterDatapointType = {
           id: attrs.Id,
           number: optInt(attrs.Number) ?? 0,
           name: attrs.Name ?? attrs.Id,
-          text: attrs.Text ?? attrs.Name ?? attrs.Id,
-          domainAddressLength: optInt(attrs.DomainAddressLength),
+          text: attrs.Text ?? "",
+          sizeInBit: optInt(attrs.SizeInBit) ?? 0,
+          pdt: attrs.PDT,
+          subtypes: [],
         };
+        data.datapointTypes[dpt.id] = dpt;
+        currentDpt = dpt;
         return;
       }
       if (tag === "Manufacturer" && attrs.Id) {
@@ -489,6 +584,16 @@ export function parseKnxMasterData(masterXml: string, language?: string): KnxMas
           id: attrs.Id,
           numericId: optInt(attrs.KnxManufacturerId) ?? parseManufacturerNumericId(attrs.Id),
           name: attrs.Name ?? attrs.Id,
+        };
+        return;
+      }
+      if (tag === "MediumType" && attrs.Id) {
+        data.mediumTypes[attrs.Id] = {
+          id: attrs.Id,
+          number: optInt(attrs.Number) ?? 0,
+          name: attrs.Name ?? attrs.Id,
+          text: attrs.Text ?? attrs.Name ?? attrs.Id,
+          domainAddressLength: optInt(attrs.DomainAddressLength),
         };
         return;
       }
@@ -510,6 +615,14 @@ export function parseKnxMasterData(masterXml: string, language?: string): KnxMas
         };
         return;
       }
+      if (tag === "KNX") {
+        data.schemaVersion = extractSchemaVersionFromXmlns(attrs.xmlns);
+        return;
+      }
+      if (tag === "MasterData") {
+        data.version = optInt(attrs.Version);
+        return;
+      }
     },
     onEnd(tag) {
       if (tag === "DatapointType") currentDpt = null;
@@ -519,27 +632,33 @@ export function parseKnxMasterData(masterXml: string, language?: string): KnxMas
 
   // Apply requested language translations if available
   if (translations.size > 0) {
-    for (const dpt of Object.values(data.datapointTypes)) {
-      const tr = translations.get(dpt.id);
-      if (tr?.Text) dpt.text = tr.Text;
+    for (const id in data.datapointTypes) {
+      const tr = translations.get(id);
+      if (tr?.Text) data.datapointTypes[id].text = tr.Text;
     }
-    for (const sub of Object.values(data.datapointSubtypes)) {
-      const tr = translations.get(sub.id);
-      if (tr?.Text) sub.text = tr.Text;
+    for (const id in data.datapointSubtypes) {
+      const tr = translations.get(id);
+      if (tr?.Text) data.datapointSubtypes[id].text = tr.Text;
     }
-    for (const mt of Object.values(data.mediumTypes)) {
-      const tr = translations.get(mt.id);
-      if (tr?.Text) mt.text = tr.Text;
+    for (const id in data.mediumTypes) {
+      const tr = translations.get(id);
+      if (tr?.Text) data.mediumTypes[id].text = tr.Text;
     }
-    for (const su of Object.values(data.spaceUsages)) {
-      const tr = translations.get(su.id);
-      if (tr?.Text) su.text = tr.Text;
-      if (tr?.Description) su.description = tr.Description;
+    for (const id in data.spaceUsages) {
+      const tr = translations.get(id);
+      if (tr) {
+        const su = data.spaceUsages[id];
+        if (tr.Text) su.text = tr.Text;
+        if (tr.Description) su.description = tr.Description;
+      }
     }
-    for (const ft of Object.values(data.functionTypes)) {
-      const tr = translations.get(ft.id);
-      if (tr?.Text) ft.text = tr.Text;
-      if (tr?.Description) ft.description = tr.Description;
+    for (const id in data.functionTypes) {
+      const tr = translations.get(id);
+      if (tr) {
+        const ft = data.functionTypes[id];
+        if (tr.Text) ft.text = tr.Text;
+        if (tr.Description) ft.description = tr.Description;
+      }
     }
   }
 
@@ -1655,6 +1774,9 @@ export function parseInstallationXml(xml: string, installationId: string = "0"):
           return "capture";
         }
       }
+    },
+    wantsText() {
+      return inBinaryDataText;
     },
     onText(text) {
       if (inBinaryDataText) {

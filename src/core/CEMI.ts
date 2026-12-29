@@ -19,7 +19,6 @@ import {
 import { MESSAGE_CODE_FIELD } from "./MessageCodeField";
 import { ErrorCodeSet } from "./enum/ErrorCodeSet";
 import { TPDU } from "./layers/data/TPDU";
-import { TPCI } from "./layers/interfaces/TPCI";
 
 /**
  * Enum for Additional Information Types (PDF Section 4.1.4.3.1)
@@ -38,8 +37,10 @@ export enum CEMIAddInfoType {
   MANUFACTURER_SPECIFIC = 0xfe,
 }
 
+const EMPTY_BUFFER = Buffer.alloc(0);
+
 export class AdditionalInformationField implements DescribeEstructure {
-  private _items: AddInfoBase[] = [];
+  private _items: AddInfoBase[];
 
   constructor(items: AddInfoBase[] = []) {
     this._items = items;
@@ -64,15 +65,35 @@ export class AdditionalInformationField implements DescribeEstructure {
    * Ojo: Esto es lo que va en el byte "Additional Info Length" del frame cEMI.
    */
   public get length(): number {
-    return this._items.reduce((acc, item) => acc + item.totalLength, 0);
+    let total = 0;
+    const items = this._items;
+    for (let i = 0; i < items.length; i++) {
+      total += items[i].totalLength;
+    }
+    return total;
+  }
+
+  /**
+   * Escribe todas las piezas de información adicional directamente en `target` desde `offset`.
+   */
+  public writeTo(target: Buffer, offset: number): number {
+    let pos = offset;
+    const items = this._items;
+    for (let i = 0; i < items.length; i++) {
+      pos += items[i].writeTo(target, pos);
+    }
+    return pos - offset;
   }
 
   /**
    * Genera el buffer concatenado de todos los elementos.
    */
   public toBuffer(): Buffer {
-    const buffers = this._items.map((item) => item.getBuffer());
-    return Buffer.concat(buffers);
+    const len = this.length;
+    if (len === 0) return EMPTY_BUFFER;
+    const buffer = Buffer.alloc(len);
+    this.writeTo(buffer, 0);
+    return buffer;
   }
 
   /**
@@ -88,11 +109,10 @@ export class AdditionalInformationField implements DescribeEstructure {
       // 1. Validar que al menos podemos leer Type ID y Length (2 bytes mínimo)
       if (offset + 2 > buffer.length) {
         throw new Error("AddInfo invalid, the length is too short");
-        break;
       }
 
-      const typeId = buffer.readUInt8(offset);
-      const len = buffer.readUInt8(offset + 1); // Longitud de la DATA, no del bloque entero
+      const typeId = buffer[offset];
+      const len = buffer[offset + 1]; // Longitud de la DATA, no del bloque entero
 
       const totalBlockSize = 2 + len; // Type(1) + Len(1) + Data(len)
 
@@ -173,21 +193,19 @@ export class AdditionalInformationField implements DescribeEstructure {
 }
 
 export class CEMI {
+  private static readonly _fromBufferTable: Array<((buffer: Buffer) => CEMIInstance) | undefined> = new Array(256).fill(
+    undefined,
+  );
+
   constructor() {
     throw new Error("This class is static");
   }
 
   static fromBuffer(buffer: Buffer): CEMIInstance {
-    const messageCode = buffer.readUInt8(0);
-    const groups = [this.DataLinkLayerCEMI, this.TransportLayerCEMI, this.ManagementCEMI];
-
-    for (const group of groups) {
-      for (const [key, cls] of Object.entries(group)) {
-        const mapping = (MESSAGE_CODE_FIELD as any)[key];
-        if (mapping?.CEMI?.value === messageCode) {
-          return (cls as any).fromBuffer(buffer);
-        }
-      }
+    const messageCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
+    const parser = CEMI._fromBufferTable[messageCode];
+    if (parser !== undefined) {
+      return parser(buffer);
     }
 
     throw new Error(`Unknown CEMI message code: 0x${messageCode.toString(16)}`);
@@ -195,6 +213,15 @@ export class CEMI {
 
   static DataLinkLayerCEMI = {
     "L_Data.req": class L_Data_req implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Data.req"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      controlField1: ControlField;
+      controlField2: ExtendedControlField;
+      sourceAddress: string;
+      destinationAddress: string;
+      length: number;
+      TPDU: TPDU;
+
       constructor(
         additionalInfo: AddInfoBase[] | null = null,
         controlField1: ControlField,
@@ -203,7 +230,9 @@ export class CEMI {
         destinationAddress: string,
         TPDU: TPDU,
       ) {
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField();
         this.controlField1 = controlField1;
         this.controlField2 = controlField2;
         this.sourceAddress = sourceAddress;
@@ -211,82 +240,58 @@ export class CEMI {
         this.TPDU = TPDU;
         this.length = TPDU.apdu.length;
       }
-      messageCode = MESSAGE_CODE_FIELD["L_Data.req"].CEMI.value;
-      additionalInfo: AdditionalInformationField = new AdditionalInformationField();
-      controlField1: ControlField = new ControlField();
-      controlField2: ExtendedControlField = new ExtendedControlField();
-      sourceAddress: string = "";
-      destinationAddress: string = "";
-      length: number = 0;
-      TPDU: TPDU = new TPDU();
 
       toBuffer(): Buffer {
-        // Cálculo correcto del tamaño total
-        // Offset base = 2 (MC + AddInfoLen) + AddInfoData
-        const baseOffset = 2 + this.additionalInfo.length;
-
-        // 7 bytes fijos después de AddInfo: CF1(1) + CF2(1) + Src(2) + Dst(2) + Len(1)
-        const buffer = Buffer.alloc(baseOffset + 7 + this.TPDU.length);
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
+        const tpduLen = this.TPDU.length;
+        const buffer = Buffer.alloc(baseOffset + 7 + tpduLen);
 
         buffer[0] = this.messageCode;
-        buffer[1] = this.additionalInfo.length;
+        buffer[1] = addInfoLen;
 
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
 
-        this.controlField1.buffer.copy(buffer, baseOffset);
-        this.controlField2.getBuffer().copy(buffer, baseOffset + 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, baseOffset + 2);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, baseOffset + 4);
+        buffer[baseOffset] = this.controlField1.value;
+        buffer[baseOffset + 1] = this.controlField2.toNumber();
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), baseOffset + 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), baseOffset + 4);
         buffer[baseOffset + 6] = this.length;
-        this.TPDU.toBuffer().copy(buffer, baseOffset + 7);
+        this.TPDU.writeTo(buffer, baseOffset + 7);
 
         return buffer;
       }
 
       static fromBuffer(buffer: Buffer): L_Data_req {
-        // 1. Validar Message Code
-        const msgCode = buffer.readUInt8(0);
+        const msgCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (msgCode !== MESSAGE_CODE_FIELD["L_Data.req"].CEMI.value) {
           throw new Error(`Invalid Message Code for L_Data.req: expected 0x11, got 0x${msgCode.toString(16)}`);
         }
 
-        // 2. Parse Additional Info Length & Data
-        const addInfoLength = buffer.readUInt8(1);
-        let additionalInfoInstance: AdditionalInformationField | null = null;
-
-        // Offset base correcto según estándar (2 + len)
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-
-        if (addInfoLength > 0) {
-          const addInfoBuffer = buffer.subarray(2, baseOffset);
-          additionalInfoInstance = AdditionalInformationField.fromBuffer(addInfoBuffer);
+        if (buffer.length < baseOffset + 7) {
+          buffer.readUInt8(baseOffset + 6);
         }
 
-        // 3. Control Fields
-        const controlField1 = new ControlField(buffer.subarray(baseOffset, baseOffset + 1).readUint8());
-        const controlField2 = new ExtendedControlField(buffer.subarray(baseOffset + 1, baseOffset + 2));
+        let addInfoData: AddInfoBase[] | null = null;
+        if (addInfoLength > 0) {
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
+        }
 
-        // 4. Addresses
-        const srcBuffer = buffer.subarray(baseOffset + 2, baseOffset + 4);
-        const dstBuffer = buffer.subarray(baseOffset + 4, baseOffset + 6);
+        const controlField1 = new ControlField(buffer[baseOffset]);
+        const controlField2 = new ExtendedControlField(buffer[baseOffset + 1]);
 
-        const sourceAddress = KNXHelper.GetAddress(srcBuffer, ".") as string;
-        const destinationAddress = KNXHelper.GetAddress(dstBuffer, controlField2.addressType ? "/" : ".") as string;
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(baseOffset + 2), ".");
+        const destinationAddress = KNXHelper.GetAddress(
+          buffer.readUInt16BE(baseOffset + 4),
+          controlField2.addressType ? "/" : ".",
+        );
 
-        // 5. Data Length (L)
-        // Indica la longitud en bytes del LSDU (Link Service Data Unit)
-        const length = buffer.readUInt8(baseOffset + 6);
-
-        // 6. TPDU
-        // Extraemos exactamente 'length' bytes para el TPDU
-        // !!! The length specified in the message is the length of the APDU; therefore, when constructing the TPDU, one more octet is needed for the TPCI.
-        const tpduBuffer = buffer.subarray(baseOffset + 7, baseOffset + 7 + length + 1);
-        const tpdu = TPDU.fromBuffer(tpduBuffer);
-
-        // Extraemos la información interna del wrapper AdditionalInformationField si existe
-        const addInfoData = additionalInfoInstance?.items ?? null;
+        const length = buffer[baseOffset + 6];
+        const tpdu = TPDU.fromBuffer(buffer.subarray(baseOffset + 7, baseOffset + 7 + length + 1));
 
         return new L_Data_req(addInfoData, controlField1, controlField2, sourceAddress, destinationAddress, tpdu);
       }
@@ -305,6 +310,15 @@ export class CEMI {
       }
     },
     "L_Data.con": class L_Data_con implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Data.con"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      controlField1: ControlField;
+      controlField2: ExtendedControlField;
+      sourceAddress: string;
+      destinationAddress: string;
+      length: number;
+      TPDU: TPDU;
+
       constructor(
         additionalInfo: AddInfoBase[] | null = null,
         controlField1: ControlField,
@@ -313,7 +327,9 @@ export class CEMI {
         destinationAddress: string,
         TPDU: TPDU,
       ) {
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField();
         this.controlField1 = controlField1;
         this.controlField2 = controlField2;
         this.sourceAddress = sourceAddress;
@@ -321,82 +337,58 @@ export class CEMI {
         this.TPDU = TPDU;
         this.length = TPDU.apdu.length;
       }
-      messageCode = MESSAGE_CODE_FIELD["L_Data.con"].CEMI.value;
-      additionalInfo: AdditionalInformationField = new AdditionalInformationField();
-      controlField1: ControlField = new ControlField();
-      controlField2: ExtendedControlField = new ExtendedControlField();
-      sourceAddress: string = "";
-      destinationAddress: string = "";
-      length: number = 0;
-      TPDU: TPDU = new TPDU();
 
       toBuffer(): Buffer {
-        // Cálculo correcto del tamaño total
-        // Offset base = 2 (MC + AddInfoLen) + AddInfoData
-        const baseOffset = 2 + this.additionalInfo.length;
-
-        // 7 bytes fijos después de AddInfo: CF1(1) + CF2(1) + Src(2) + Dst(2) + Len(1)
-        const buffer = Buffer.alloc(baseOffset + 7 + this.TPDU.length);
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
+        const tpduLen = this.TPDU.length;
+        const buffer = Buffer.alloc(baseOffset + 7 + tpduLen);
 
         buffer[0] = this.messageCode;
-        buffer[1] = this.additionalInfo.length;
+        buffer[1] = addInfoLen;
 
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
 
-        this.controlField1.buffer.copy(buffer, baseOffset);
-        this.controlField2.getBuffer().copy(buffer, baseOffset + 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, baseOffset + 2);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, baseOffset + 4);
+        buffer[baseOffset] = this.controlField1.value;
+        buffer[baseOffset + 1] = this.controlField2.toNumber();
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), baseOffset + 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), baseOffset + 4);
         buffer[baseOffset + 6] = this.length;
-        this.TPDU.toBuffer().copy(buffer, baseOffset + 7);
+        this.TPDU.writeTo(buffer, baseOffset + 7);
 
         return buffer;
       }
 
       static fromBuffer(buffer: Buffer): L_Data_con {
-        // 1. Validar Message Code
-        const msgCode = buffer.readUInt8(0);
+        const msgCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (msgCode !== MESSAGE_CODE_FIELD["L_Data.con"].CEMI.value) {
           throw new Error(`Invalid Message Code for L_Data.con: expected 0x2E, got 0x${msgCode.toString(16)}`);
         }
 
-        // 2. Parse Additional Info Length & Data
-        const addInfoLength = buffer.readUInt8(1);
-        let additionalInfoInstance: AdditionalInformationField | null = null;
-
-        // Offset base correcto según estándar (2 + len)
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-
-        if (addInfoLength > 0) {
-          const addInfoBuffer = buffer.subarray(2, baseOffset);
-          additionalInfoInstance = AdditionalInformationField.fromBuffer(addInfoBuffer);
+        if (buffer.length < baseOffset + 7) {
+          buffer.readUInt8(baseOffset + 6);
         }
 
-        // 3. Control Fields
-        const controlField1 = new ControlField(buffer.subarray(baseOffset, baseOffset + 1).readUint8());
-        const controlField2 = new ExtendedControlField(buffer.subarray(baseOffset + 1, baseOffset + 2));
+        let addInfoData: AddInfoBase[] | null = null;
+        if (addInfoLength > 0) {
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
+        }
 
-        // 4. Addresses
-        const srcBuffer = buffer.subarray(baseOffset + 2, baseOffset + 4);
-        const dstBuffer = buffer.subarray(baseOffset + 4, baseOffset + 6);
+        const controlField1 = new ControlField(buffer[baseOffset]);
+        const controlField2 = new ExtendedControlField(buffer[baseOffset + 1]);
 
-        const sourceAddress = KNXHelper.GetAddress(srcBuffer, ".") as string;
-        const destinationAddress = KNXHelper.GetAddress(dstBuffer, controlField2.addressType ? "/" : ".") as string;
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(baseOffset + 2), ".");
+        const destinationAddress = KNXHelper.GetAddress(
+          buffer.readUInt16BE(baseOffset + 4),
+          controlField2.addressType ? "/" : ".",
+        );
 
-        // 5. Data Length (L)
-        // Indica la longitud en bytes del LSDU (Link Service Data Unit)
-        const length = buffer.readUInt8(baseOffset + 6);
-
-        // 6. TPDU
-        // Extraemos exactamente 'length' bytes para el TPDU
-        // !!! The length specified in the message is the length of the APDU; therefore, when constructing the TPDU, one more octet is needed for the TPCI.
-        const tpduBuffer = buffer.subarray(baseOffset + 7, baseOffset + 7 + length + 1);
-        const tpdu = TPDU.fromBuffer(tpduBuffer);
-
-        // Extraemos la información interna del wrapper AdditionalInformationField si existe
-        const addInfoData = additionalInfoInstance?.items ?? null;
+        const length = buffer[baseOffset + 6];
+        const tpdu = TPDU.fromBuffer(buffer.subarray(baseOffset + 7, baseOffset + 7 + length + 1));
 
         return new L_Data_con(addInfoData, controlField1, controlField2, sourceAddress, destinationAddress, tpdu);
       }
@@ -415,6 +407,15 @@ export class CEMI {
       }
     },
     "L_Data.ind": class L_Data_ind implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Data.ind"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      controlField1: ControlField;
+      controlField2: ExtendedControlField;
+      sourceAddress: string;
+      destinationAddress: string;
+      length: number;
+      TPDU: TPDU;
+
       constructor(
         additionalInfo: AddInfoBase[] | null = null,
         controlField1: ControlField,
@@ -423,7 +424,9 @@ export class CEMI {
         destinationAddress: string,
         TPDU: TPDU,
       ) {
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField();
         this.controlField1 = controlField1;
         this.controlField2 = controlField2;
         this.sourceAddress = sourceAddress;
@@ -431,85 +434,58 @@ export class CEMI {
         this.TPDU = TPDU;
         this.length = TPDU.apdu.length;
       }
-      messageCode = MESSAGE_CODE_FIELD["L_Data.ind"].CEMI.value;
-      additionalInfo: AdditionalInformationField = new AdditionalInformationField();
-      controlField1: ControlField = new ControlField();
-      controlField2: ExtendedControlField = new ExtendedControlField();
-      sourceAddress: string = "";
-      destinationAddress: string = "";
-      length: number = 0;
-      TPDU: TPDU = new TPDU();
 
       toBuffer(): Buffer {
-        // Cálculo correcto del tamaño total
-        // Offset base = 2 (MC + AddInfoLen) + AddInfoData
-        const baseOffset = 2 + this.additionalInfo.length;
-
-        // 7 bytes fijos después de AddInfo: CF1(1) + CF2(1) + Src(2) + Dst(2) + Len(1)
-        const buffer = Buffer.alloc(baseOffset + 7 + this.TPDU.length);
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
+        const tpduLen = this.TPDU.length;
+        const buffer = Buffer.alloc(baseOffset + 7 + tpduLen);
 
         buffer[0] = this.messageCode;
-        buffer[1] = this.additionalInfo.length;
+        buffer[1] = addInfoLen;
 
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
 
-        this.controlField1.buffer.copy(buffer, baseOffset);
-        this.controlField2.getBuffer().copy(buffer, baseOffset + 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, baseOffset + 2);
-        KNXHelper.GetAddress(this.destinationAddress, this.controlField2.addressType === 1 ? "/" : ".").copy(
-          buffer,
-          baseOffset + 4,
-        );
+        buffer[baseOffset] = this.controlField1.value;
+        buffer[baseOffset + 1] = this.controlField2.toNumber();
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), baseOffset + 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), baseOffset + 4);
         buffer[baseOffset + 6] = this.length;
-        this.TPDU.toBuffer().copy(buffer, baseOffset + 7);
+        this.TPDU.writeTo(buffer, baseOffset + 7);
 
         return buffer;
       }
 
       static fromBuffer(buffer: Buffer): L_Data_ind {
-        // 1. Validar Message Code
-        const msgCode = buffer.readUInt8(0);
+        const msgCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (msgCode !== MESSAGE_CODE_FIELD["L_Data.ind"].CEMI.value) {
           throw new Error(`Invalid Message Code for L_Data.ind: expected 0x29, got 0x${msgCode.toString(16)}`);
         }
 
-        // 2. Parse Additional Info Length & Data
-        const addInfoLength = buffer.readUInt8(1);
-        let additionalInfoInstance: AdditionalInformationField | null = null;
-
-        // Offset base correcto según estándar (2 + len)
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-
-        if (addInfoLength > 0) {
-          const addInfoBuffer = buffer.subarray(2, baseOffset);
-          additionalInfoInstance = AdditionalInformationField.fromBuffer(addInfoBuffer);
+        if (buffer.length < baseOffset + 7) {
+          buffer.readUInt8(baseOffset + 6);
         }
 
-        // 3. Control Fields
-        const controlField1 = new ControlField(buffer.subarray(baseOffset, baseOffset + 1).readUint8());
-        const controlField2 = new ExtendedControlField(buffer.subarray(baseOffset + 1, baseOffset + 2));
+        let addInfoData: AddInfoBase[] | null = null;
+        if (addInfoLength > 0) {
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
+        }
 
-        // 4. Addresses
-        const srcBuffer = buffer.subarray(baseOffset + 2, baseOffset + 4);
-        const dstBuffer = buffer.subarray(baseOffset + 4, baseOffset + 6);
+        const controlField1 = new ControlField(buffer[baseOffset]);
+        const controlField2 = new ExtendedControlField(buffer[baseOffset + 1]);
 
-        const sourceAddress = KNXHelper.GetAddress(srcBuffer, ".") as string;
-        const destinationAddress = KNXHelper.GetAddress(dstBuffer, controlField2.addressType ? "/" : ".") as string;
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(baseOffset + 2), ".");
+        const destinationAddress = KNXHelper.GetAddress(
+          buffer.readUInt16BE(baseOffset + 4),
+          controlField2.addressType ? "/" : ".",
+        );
 
-        // 5. Data Length (L)
-        // Indica la longitud en bytes del LSDU (Link Service Data Unit)
-        const length = buffer.readUInt8(baseOffset + 6);
-
-        // 6. TPDU
-        // Extraemos exactamente 'length' bytes para el TPDU
-        // !!! The length specified in the message is the length of the APDU; therefore, when constructing the TPDU, one more octet is needed for the TPCI.
-        const tpduBuffer = buffer.subarray(baseOffset + 7, baseOffset + 7 + length + 1);
-        const tpdu = TPDU.fromBuffer(tpduBuffer);
-
-        // Extraemos la información interna del wrapper AdditionalInformationField si existe
-        const addInfoData = additionalInfoInstance?.items ?? null;
+        const length = buffer[baseOffset + 6];
+        const tpdu = TPDU.fromBuffer(buffer.subarray(baseOffset + 7, baseOffset + 7 + length + 1));
 
         return new L_Data_ind(addInfoData, controlField1, controlField2, sourceAddress, destinationAddress, tpdu);
       }
@@ -528,6 +504,14 @@ export class CEMI {
       }
     },
     "L_Poll_Data.req": class L_Poll_Data_req implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Poll_Data.req"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      controlField1: ControlField;
+      controlField2: ExtendedControlField;
+      sourceAddress: string;
+      destinationAddress: string;
+      numOfSlots: number;
+
       constructor(
         additionalInfo: AddInfoBase[] | null = null,
         controlField1: ControlField,
@@ -536,7 +520,9 @@ export class CEMI {
         destinationAddress: string,
         numOfSlots: number,
       ) {
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField();
         this.controlField1 = controlField1;
         this.controlField2 = controlField2;
         this.sourceAddress = sourceAddress;
@@ -544,72 +530,56 @@ export class CEMI {
         if (numOfSlots > 15) throw new Error("The numOfSLots is under of 15 (4 bits)");
         this.numOfSlots = numOfSlots;
       }
-      messageCode = MESSAGE_CODE_FIELD["L_Poll_Data.req"].CEMI.value;
-      additionalInfo: AdditionalInformationField = new AdditionalInformationField();
-      controlField1: ControlField = new ControlField();
-      controlField2: ExtendedControlField = new ExtendedControlField();
-      sourceAddress: string = "";
-      destinationAddress: string = "";
-      numOfSlots: number = 0;
 
       toBuffer(): Buffer {
-        // Cálculo correcto del tamaño total
-        // Offset base = 2 (MC + AddInfoLen) + AddInfoData
-        const baseOffset = 2 + this.additionalInfo.length;
-
-        // 7 bytes fijos después de AddInfo: CF1(1) + CF2(1) + Src(2) + Dst(2) + Len(1)
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
         const buffer = Buffer.alloc(baseOffset + 8);
 
         buffer[0] = this.messageCode;
-        buffer[1] = this.additionalInfo.length;
+        buffer[1] = addInfoLen;
 
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
 
-        this.controlField1.buffer.copy(buffer, baseOffset);
-        this.controlField2.getBuffer().copy(buffer, baseOffset + 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, baseOffset + 2);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, baseOffset + 4);
-        buffer.writeUInt8(this.numOfSlots, 6 + baseOffset);
+        buffer[baseOffset] = this.controlField1.value;
+        buffer[baseOffset + 1] = this.controlField2.toNumber();
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), baseOffset + 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), baseOffset + 4);
+        buffer[baseOffset + 6] = this.numOfSlots & 0xff;
+        buffer[baseOffset + 7] = 0;
 
         return buffer;
       }
 
       static fromBuffer(buffer: Buffer): L_Poll_Data_req {
-        // 1. Validar Message Code
-        const msgCode = buffer.readUInt8(0);
+        const msgCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (msgCode !== MESSAGE_CODE_FIELD["L_Poll_Data.req"].CEMI.value) {
           throw new Error(`Invalid Message Code for L_Poll_Data.req: expected 0x13, got 0x${msgCode.toString(16)}`);
         }
 
-        // 2. Parse Additional Info Length & Data
-        const addInfoLength = buffer.readUInt8(1);
-        let additionalInfoInstance: AdditionalInformationField | null = null;
-
-        // Offset base correcto según estándar (2 + len)
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-
-        if (addInfoLength > 0) {
-          const addInfoBuffer = buffer.subarray(2, baseOffset);
-          additionalInfoInstance = AdditionalInformationField.fromBuffer(addInfoBuffer);
+        if (buffer.length < baseOffset + 7) {
+          buffer.readUInt8(baseOffset + 6);
         }
 
-        // 3. Control Fields
-        const controlField1 = new ControlField(buffer.subarray(baseOffset, baseOffset + 1).readUint8());
-        const controlField2 = new ExtendedControlField(buffer.subarray(baseOffset + 1, baseOffset + 2));
+        let addInfoData: AddInfoBase[] | null = null;
+        if (addInfoLength > 0) {
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
+        }
 
-        // 4. Addresses
-        const srcBuffer = buffer.subarray(baseOffset + 2, baseOffset + 4);
-        const dstBuffer = buffer.subarray(baseOffset + 4, baseOffset + 6);
+        const controlField1 = new ControlField(buffer[baseOffset]);
+        const controlField2 = new ExtendedControlField(buffer[baseOffset + 1]);
 
-        const sourceAddress = KNXHelper.GetAddress(srcBuffer, ".") as string;
-        const destinationAddress = KNXHelper.GetAddress(dstBuffer, controlField2.addressType ? "/" : ".") as string;
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(baseOffset + 2), ".");
+        const destinationAddress = KNXHelper.GetAddress(
+          buffer.readUInt16BE(baseOffset + 4),
+          controlField2.addressType ? "/" : ".",
+        );
 
-        const numOfSlots = buffer.subarray(6 + baseOffset, 7 + baseOffset).readUint8() & 0x0f;
-
-        // Extraemos la información interna del wrapper AdditionalInformationField si existe
-        const addInfoData = additionalInfoInstance?.items ?? null;
+        const numOfSlots = buffer[baseOffset + 6] & 0x0f;
 
         return new L_Poll_Data_req(
           addInfoData,
@@ -634,6 +604,15 @@ export class CEMI {
       }
     },
     "L_Poll_Data.con": class L_Poll_Data_con implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Data.ind"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      controlField1: ControlField;
+      controlField2: ExtendedControlField;
+      sourceAddress: string;
+      destinationAddress: string;
+      numOfSlots: number;
+      pollData: Buffer;
+
       constructor(
         additionalInfo: AddInfoBase[] | null = null,
         controlField1: ControlField,
@@ -643,7 +622,9 @@ export class CEMI {
         numOfSlots: number,
         pollData: Buffer,
       ) {
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField();
         this.controlField1 = controlField1;
         this.controlField2 = controlField2;
         this.sourceAddress = sourceAddress;
@@ -652,75 +633,57 @@ export class CEMI {
         this.numOfSlots = numOfSlots;
         this.pollData = pollData;
       }
-      messageCode = MESSAGE_CODE_FIELD["L_Data.ind"].CEMI.value;
-      additionalInfo: AdditionalInformationField = new AdditionalInformationField();
-      controlField1: ControlField = new ControlField();
-      controlField2: ExtendedControlField = new ExtendedControlField();
-      sourceAddress: string = "";
-      destinationAddress: string = "";
-      numOfSlots: number = 0;
-      pollData: Buffer = Buffer.alloc(1);
 
       toBuffer(): Buffer {
-        // Cálculo correcto del tamaño total
-        // Offset base = 2 (MC + AddInfoLen) + AddInfoData
-        const baseOffset = 2 + this.additionalInfo.length;
-
-        // 7 bytes fijos después de AddInfo: CF1(1) + CF2(1) + Src(2) + Dst(2) + Len(1)
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
         const buffer = Buffer.alloc(baseOffset + 8);
 
         buffer[0] = this.messageCode;
-        buffer[1] = this.additionalInfo.length;
+        buffer[1] = addInfoLen;
 
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
 
-        this.controlField1.buffer.copy(buffer, baseOffset);
-        this.controlField2.getBuffer().copy(buffer, baseOffset + 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, baseOffset + 2);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, baseOffset + 4);
-        buffer.writeUInt8(this.numOfSlots, 6 + baseOffset);
+        buffer[baseOffset] = this.controlField1.value;
+        buffer[baseOffset + 1] = this.controlField2.toNumber();
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), baseOffset + 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), baseOffset + 4);
+        buffer[baseOffset + 6] = this.numOfSlots & 0xff;
         this.pollData.copy(buffer, 7 + baseOffset);
 
         return buffer;
       }
 
       static fromBuffer(buffer: Buffer): L_Poll_Data_con {
-        // 1. Validar Message Code
-        const msgCode = buffer.readUInt8(0);
+        const msgCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (msgCode !== MESSAGE_CODE_FIELD["L_Poll_Data.con"].CEMI.value) {
           throw new Error(`Invalid Message Code for L_Poll_Data.con: expected 0x25, got 0x${msgCode.toString(16)}`);
         }
 
-        // 2. Parse Additional Info Length & Data
-        const addInfoLength = buffer.readUInt8(1);
-        let additionalInfoInstance: AdditionalInformationField | null = null;
-
-        // Offset base correcto según estándar (2 + len)
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-
-        if (addInfoLength > 0) {
-          const addInfoBuffer = buffer.subarray(2, baseOffset);
-          additionalInfoInstance = AdditionalInformationField.fromBuffer(addInfoBuffer);
+        if (buffer.length < baseOffset + 7) {
+          buffer.readUInt8(baseOffset + 6);
         }
 
-        // 3. Control Fields
-        const controlField1 = new ControlField(buffer.subarray(baseOffset, baseOffset + 1).readUint8());
-        const controlField2 = new ExtendedControlField(buffer.subarray(baseOffset + 1, baseOffset + 2));
+        let addInfoData: AddInfoBase[] | null = null;
+        if (addInfoLength > 0) {
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
+        }
 
-        // 4. Addresses
-        const srcBuffer = buffer.subarray(baseOffset + 2, baseOffset + 4);
-        const dstBuffer = buffer.subarray(baseOffset + 4, baseOffset + 6);
+        const controlField1 = new ControlField(buffer[baseOffset]);
+        const controlField2 = new ExtendedControlField(buffer[baseOffset + 1]);
 
-        const sourceAddress = KNXHelper.GetAddress(srcBuffer, ".") as string;
-        const destinationAddress = KNXHelper.GetAddress(dstBuffer, controlField2.addressType ? "/" : ".") as string;
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(baseOffset + 2), ".");
+        const destinationAddress = KNXHelper.GetAddress(
+          buffer.readUInt16BE(baseOffset + 4),
+          controlField2.addressType ? "/" : ".",
+        );
 
-        const numOfSlots = buffer.subarray(6 + baseOffset, 7 + baseOffset).readUint8() & 0x0f;
+        const numOfSlots = buffer[baseOffset + 6] & 0x0f;
         const pollData = buffer.subarray(7 + baseOffset);
-
-        // Extraemos la información interna del wrapper AdditionalInformationField si existe
-        const addInfoData = additionalInfoInstance?.items ?? null;
 
         return new L_Poll_Data_con(
           addInfoData,
@@ -746,22 +709,25 @@ export class CEMI {
       }
     },
     "L_Raw.req": class L_Raw_req implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Raw.req"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      data: Buffer;
+
       constructor(additionalInfo: AddInfoBase[] | null = null, data: Buffer) {
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField();
         this.data = data;
       }
 
-      messageCode = MESSAGE_CODE_FIELD["L_Raw.req"].CEMI.value;
-      additionalInfo = new AdditionalInformationField();
-      data: Buffer = Buffer.alloc(1);
-
       toBuffer(): Buffer {
-        const baseOffset = 2 + this.additionalInfo.length;
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
         const buffer = Buffer.alloc(baseOffset + this.data.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        buffer.writeUInt8(this.additionalInfo.length, 1);
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        buffer[0] = this.messageCode;
+        buffer[1] = addInfoLen;
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
         this.data.copy(buffer, baseOffset);
         return buffer;
@@ -777,37 +743,39 @@ export class CEMI {
       }
 
       static fromBuffer(buffer: Buffer) {
-        const messageCode = buffer.readUInt8(0);
+        const messageCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (messageCode !== MESSAGE_CODE_FIELD["L_Raw.req"].CEMI.value)
           throw new Error(`Invalid Message Code for L_Raw.req: expected 0x10, got 0x${messageCode.toString(16)}`);
-        const addInfoLength = buffer.readUint8(1);
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-        let addInfo: AdditionalInformationField | null = null;
+        let addInfoData: AddInfoBase[] | null = null;
         if (addInfoLength > 0) {
-          addInfo = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset));
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
         }
         const data = buffer.subarray(baseOffset + 1);
-        const addInfoData = addInfo?.items ?? null;
         return new L_Raw_req(addInfoData, data);
       }
     },
     "L_Raw.con": class L_Raw_con implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Raw.con"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      data: Buffer;
+
       constructor(additionalInfo: AddInfoBase[] | null = null, data: Buffer) {
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField();
         this.data = data;
       }
 
-      messageCode = MESSAGE_CODE_FIELD["L_Raw.con"].CEMI.value;
-      additionalInfo = new AdditionalInformationField();
-      data: Buffer = Buffer.alloc(1);
-
       toBuffer(): Buffer {
-        const baseOffset = 2 + this.additionalInfo.length;
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
         const buffer = Buffer.alloc(baseOffset + this.data.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        buffer.writeUInt8(this.additionalInfo.length, 1);
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        buffer[0] = this.messageCode;
+        buffer[1] = addInfoLen;
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
         this.data.copy(buffer, baseOffset);
         return buffer;
@@ -823,37 +791,39 @@ export class CEMI {
       }
 
       static fromBuffer(buffer: Buffer) {
-        const messageCode = buffer.readUInt8(0);
+        const messageCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (messageCode !== MESSAGE_CODE_FIELD["L_Raw.con"].CEMI.value)
           throw new Error(`Invalid Message Code for L_Raw.con: expected 0x2f, got 0x${messageCode.toString(16)}`);
-        const addInfoLength = buffer.readUint8(1);
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-        let addInfo: AdditionalInformationField | null = null;
+        let addInfoData: AddInfoBase[] | null = null;
         if (addInfoLength > 0) {
-          addInfo = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset));
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
         }
         const data = buffer.subarray(baseOffset + 1);
-        const addInfoData = addInfo?.items ?? null;
         return new L_Raw_con(addInfoData, data);
       }
     },
     "L_Raw.ind": class L_Raw_ind implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Raw.ind"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      data: Buffer;
+
       constructor(additionalInfo: AddInfoBase[] | null = null, data: Buffer) {
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField();
         this.data = data;
       }
 
-      messageCode = MESSAGE_CODE_FIELD["L_Raw.ind"].CEMI.value;
-      additionalInfo = new AdditionalInformationField();
-      data: Buffer = Buffer.alloc(1);
-
       toBuffer(): Buffer {
-        const baseOffset = 2 + this.additionalInfo.length;
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
         const buffer = Buffer.alloc(baseOffset + this.data.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        buffer.writeUInt8(this.additionalInfo.length, 1);
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        buffer[0] = this.messageCode;
+        buffer[1] = addInfoLen;
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
         this.data.copy(buffer, baseOffset);
         return buffer;
@@ -869,38 +839,41 @@ export class CEMI {
       }
 
       static fromBuffer(buffer: Buffer) {
-        const messageCode = buffer.readUInt8(0);
+        const messageCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (messageCode !== MESSAGE_CODE_FIELD["L_Raw.ind"].CEMI.value)
           throw new Error(`Invalid Message Code for L_Raw.ind: expected 0x2D, got 0x${messageCode.toString(16)}`);
-        const addInfoLength = buffer.readUint8(1);
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-        let addInfo: AdditionalInformationField | null = null;
+        let addInfoData: AddInfoBase[] | null = null;
         if (addInfoLength > 0) {
-          addInfo = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset));
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
         }
         const data = buffer.subarray(baseOffset + 1);
-        const addInfoData = addInfo?.items ?? null;
         return new L_Raw_ind(addInfoData, data);
       }
     },
     "L_Busmon.ind": class L_Busmon_ind implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["L_Busmon.ind"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      data: Buffer;
+
       constructor(additionalInfo: AddInfoBase[] | null, data: Buffer) {
         this.data = data;
-        if (additionalInfo) this.additionalInfo = new AdditionalInformationField(additionalInfo);
+        this.additionalInfo = additionalInfo
+          ? new AdditionalInformationField(additionalInfo)
+          : new AdditionalInformationField([new BusmonitorStatusInfo(), new TimestampRelative()]);
       }
-      messageCode = MESSAGE_CODE_FIELD["L_Busmon.ind"].CEMI.value;
-      additionalInfo = new AdditionalInformationField([new BusmonitorStatusInfo(), new TimestampRelative()]);
-      data: Buffer = Buffer.alloc(1);
 
       toBuffer(): Buffer {
-        const baseOffset = 2 + this.additionalInfo.length;
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
         const buffer = Buffer.alloc(baseOffset + this.data.length);
 
         buffer[0] = this.messageCode;
-        buffer[1] = this.additionalInfo.length;
+        buffer[1] = addInfoLen;
 
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2);
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
 
         this.data.copy(buffer, baseOffset);
@@ -918,17 +891,16 @@ export class CEMI {
       }
 
       static fromBuffer(buffer: Buffer) {
-        const messageCode = buffer.readUInt8(0);
+        const messageCode = buffer.length > 0 ? buffer[0] : buffer.readUInt8(0);
         if (messageCode !== MESSAGE_CODE_FIELD["L_Busmon.ind"].CEMI.value)
           throw new Error(`Invalid Message Code for L_Busmon.ind: expected 0x2B, got 0x${messageCode.toString(16)}`);
-        const addInfoLength = buffer.readUint8(1);
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-        let addInfo: AdditionalInformationField | null = null;
+        let addInfoData: AddInfoBase[] | null = null;
         if (addInfoLength > 0) {
-          addInfo = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset));
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
         }
         const data = buffer.subarray(baseOffset);
-        const addInfoData = addInfo?.items ?? null;
         return new L_Busmon_ind(addInfoData, data);
       }
     },
@@ -936,25 +908,27 @@ export class CEMI {
 
   static TransportLayerCEMI = {
     "T_Data_Connected.req": class T_Data_Connected_ind implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["T_Data_Connected.req"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      TPDU: TPDU;
+
       constructor(addInfo: AddInfoBase[] | null, TPDU: TPDU) {
-        if (addInfo) this.additionalInfo = new AdditionalInformationField(addInfo);
+        this.additionalInfo = addInfo ? new AdditionalInformationField(addInfo) : new AdditionalInformationField();
         this.TPDU = TPDU;
       }
 
-      messageCode = MESSAGE_CODE_FIELD["T_Data_Connected.req"].CEMI.value;
-      additionalInfo = new AdditionalInformationField();
-      TPDU = new TPDU(new TPCI(0));
-
       toBuffer(): Buffer {
-        const baseOffset = 2 + this.additionalInfo.length;
-        const buffer = Buffer.alloc(baseOffset + 6 + 1 + this.TPDU.length);
-        buffer.writeUint8(this.messageCode, 0);
-        buffer.writeUint8(this.additionalInfo.length, 1);
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2, baseOffset);
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
+        const tpduLen = this.TPDU.length;
+        const buffer = Buffer.alloc(baseOffset + 6 + 1 + tpduLen);
+        buffer[0] = this.messageCode;
+        buffer[1] = addInfoLen;
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
-        buffer.writeUint8(this.TPDU.apdu.length, baseOffset + 6);
-        this.TPDU.toBuffer().copy(buffer, baseOffset + 7);
+        buffer[baseOffset + 6] = this.TPDU.apdu.length;
+        this.TPDU.writeTo(buffer, baseOffset + 7);
         return buffer;
       }
 
@@ -969,42 +943,43 @@ export class CEMI {
 
       static fromBuffer(buffer: Buffer) {
         const messageCode = MESSAGE_CODE_FIELD["T_Data_Connected.req"].CEMI.value;
-        if (messageCode !== buffer.readUint8(0)) {
+        if (messageCode !== (buffer.length > 0 ? buffer[0] : buffer.readUint8(0))) {
           throw new Error(
             `Invalid Message Code for T_Data_Connected.ind: expected 0x41, got 0x${messageCode.toString(16)}`,
           );
         }
-        const addInfoLength = buffer.readUInt8(1);
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-        let addInfo: AdditionalInformationField | null = null;
+        let addInfoData: AddInfoBase[] | null = null;
         if (addInfoLength > 0) {
-          addInfo = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset));
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
         }
-        const addInfoData = addInfo?.items ?? null;
         const tpdu = TPDU.fromBuffer(buffer.subarray(7 + baseOffset));
         return new T_Data_Connected_ind(addInfoData, tpdu);
       }
     },
     "T_Data_Connected.ind": class T_Data_Connected_ind implements ServiceMessage {
+      messageCode = MESSAGE_CODE_FIELD["T_Data_Connected.ind"].CEMI.value;
+      additionalInfo: AdditionalInformationField;
+      TPDU: TPDU;
+
       constructor(addInfo: AddInfoBase[] | null, TPDU: TPDU) {
-        if (addInfo) this.additionalInfo = new AdditionalInformationField(addInfo);
+        this.additionalInfo = addInfo ? new AdditionalInformationField(addInfo) : new AdditionalInformationField();
         this.TPDU = TPDU;
       }
 
-      messageCode = MESSAGE_CODE_FIELD["T_Data_Connected.ind"].CEMI.value;
-      additionalInfo = new AdditionalInformationField();
-      TPDU = new TPDU(new TPCI(0));
-
       toBuffer(): Buffer {
-        const baseOffset = 2 + this.additionalInfo.length;
-        const buffer = Buffer.alloc(baseOffset + 6 + 1 + this.TPDU.length);
-        buffer.writeUint8(this.messageCode, 0);
-        buffer.writeUint8(this.additionalInfo.length, 1);
-        if (this.additionalInfo.length > 0) {
-          this.additionalInfo.toBuffer().copy(buffer, 2, baseOffset);
+        const addInfoLen = this.additionalInfo.length;
+        const baseOffset = 2 + addInfoLen;
+        const tpduLen = this.TPDU.length;
+        const buffer = Buffer.alloc(baseOffset + 6 + 1 + tpduLen);
+        buffer[0] = this.messageCode;
+        buffer[1] = addInfoLen;
+        if (addInfoLen > 0) {
+          this.additionalInfo.writeTo(buffer, 2);
         }
-        buffer.writeUint8(this.TPDU.apdu.length, baseOffset + 6);
-        this.TPDU.toBuffer().copy(buffer, baseOffset + 7);
+        buffer[baseOffset + 6] = this.TPDU.apdu.length;
+        this.TPDU.writeTo(buffer, baseOffset + 7);
         return buffer;
       }
 
@@ -1019,18 +994,17 @@ export class CEMI {
 
       static fromBuffer(buffer: Buffer) {
         const messageCode = MESSAGE_CODE_FIELD["T_Data_Connected.ind"].CEMI.value;
-        if (messageCode !== buffer.readUint8(0)) {
+        if (messageCode !== (buffer.length > 0 ? buffer[0] : buffer.readUint8(0))) {
           throw new Error(
             `Invalid Message Code for T_Data_Connected.ind: expected 0x89, got 0x${messageCode.toString(16)}`,
           );
         }
-        const addInfoLength = buffer.readUInt8(1);
+        const addInfoLength = buffer.length > 1 ? buffer[1] : buffer.readUInt8(1);
         const baseOffset = 2 + addInfoLength;
-        let addInfo: AdditionalInformationField | null = null;
+        let addInfoData: AddInfoBase[] | null = null;
         if (addInfoLength > 0) {
-          addInfo = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset));
+          addInfoData = AdditionalInformationField.fromBuffer(buffer.subarray(2, baseOffset)).items;
         }
-        const addInfoData = addInfo?.items ?? null;
         const tpdu = TPDU.fromBuffer(buffer.subarray(7 + baseOffset));
         return new T_Data_Connected_ind(addInfoData, tpdu);
       }
@@ -1599,6 +1573,18 @@ export class CEMI {
       }
     },
   } as const;
+
+  static {
+    const groups = [CEMI.DataLinkLayerCEMI, CEMI.TransportLayerCEMI, CEMI.ManagementCEMI];
+    for (const group of groups) {
+      for (const [key, cls] of Object.entries(group)) {
+        const code = (MESSAGE_CODE_FIELD as any)[key]?.CEMI?.value;
+        if (typeof code === "number" && code >= 0 && code < 256 && CEMI._fromBufferTable[code] === undefined) {
+          CEMI._fromBufferTable[code] = (cls as any).fromBuffer;
+        }
+      }
+    }
+  }
 }
 
 // !! Type check in all class

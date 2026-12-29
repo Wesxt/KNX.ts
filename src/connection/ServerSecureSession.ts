@@ -1,6 +1,6 @@
-import { KNXnetIPHeader } from "../core/KNXnetIPHeader";
 import { KNXnetIPServiceType, SecureSessionStatus } from "../core/enum/KNXnetIPEnum";
 import {
+  ParsedSecureWrapperHeader,
   SecureWrapper,
   SessionAuthenticate,
   SessionResponse,
@@ -31,6 +31,7 @@ export interface ServerSecureSessionOptions {
 export interface AuthenticatedInnerFrame {
   innerFrame: Buffer;
   userId: number;
+  serviceType?: KNXnetIPServiceType;
 }
 
 /**
@@ -62,6 +63,8 @@ export class ServerSecureSession {
   private txSequence: bigint = 0n;
   private lastRxSequence: bigint = -1n;
   private sessionTimer: NodeJS.Timeout | null = null;
+  private timerDeadlineMs: number = 0;
+  private armedDurationMs: number = 0;
 
   constructor(options: ServerSecureSessionOptions) {
     if (options.sessionId <= 0 || options.sessionId > 0xffff) {
@@ -147,15 +150,17 @@ export class ServerSecureSession {
    * Invalid wrappers (MAC failure, replayed sequence, malformed inner header) are ignored per 03_08_09 §2.2.3.5.2.3.
    * Returns `{ innerFrame, userId }` when an inner KNXnet/IP service frame should be dispatched.
    */
-  public handleWrappedFrame(wrapperFrame: Buffer): AuthenticatedInnerFrame | null {
+  public handleWrappedFrame(
+    wrapperFrame: Buffer,
+    preParsed?: ParsedSecureWrapperHeader,
+  ): AuthenticatedInnerFrame | null {
     if (this._state === ServerSecureSessionState.CLOSED || !this.sessionKey) {
       return null;
     }
 
     let innerFrame: Buffer;
-    let headerInfo: ReturnType<typeof SecureWrapper.parseHeader>;
     try {
-      headerInfo = SecureWrapper.parseHeader(wrapperFrame);
+      const headerInfo = preParsed ?? SecureWrapper.parseHeaderView(wrapperFrame);
       if (headerInfo.sessionId !== this.sessionId) {
         return null;
       }
@@ -165,7 +170,7 @@ export class ServerSecureSession {
         );
         return null;
       }
-      const unwrapped = SecureWrapper.unwrap(wrapperFrame, this.sessionKey);
+      const unwrapped = SecureWrapper.unwrapParsed(wrapperFrame, this.sessionKey, headerInfo);
       this.lastRxSequence = unwrapped.sequenceNumber;
       innerFrame = unwrapped.innerFrame;
     } catch (err: any) {
@@ -173,22 +178,17 @@ export class ServerSecureSession {
       return null;
     }
 
-    let innerHeader: KNXnetIPHeader;
-    try {
-      innerHeader = KNXnetIPHeader.fromBuffer(innerFrame);
-    } catch (err: any) {
-      this.logger.warn(`Ignoring SECURE_WRAPPER with malformed inner header: ${err?.message ?? err}`);
-      return null;
-    }
+    // SecureWrapper.unwrapParsed already validated the inner KNXnet/IP header
+    const innerServiceType = innerFrame.readUInt16BE(2) as KNXnetIPServiceType;
 
     // E01 / E02: SESSION_AUTHENTICATE
-    if (innerHeader.serviceType === KNXnetIPServiceType.SESSION_AUTHENTICATE) {
+    if (innerServiceType === KNXnetIPServiceType.SESSION_AUTHENTICATE) {
       this.handleSessionAuthenticate(innerFrame);
       return null;
     }
 
     // E03 / E04 / invalid SESSION_STATUS
-    if (innerHeader.serviceType === KNXnetIPServiceType.SESSION_STATUS) {
+    if (innerServiceType === KNXnetIPServiceType.SESSION_STATUS) {
       this.handleSessionStatus(innerFrame);
       return null;
     }
@@ -197,7 +197,7 @@ export class ServerSecureSession {
     if (this._state === ServerSecureSessionState.UNAUTHENTICATED) {
       // Action A6
       this.logger.warn(
-        `Received inner service 0x${innerHeader.serviceType.toString(16)} while UNAUTHENTICATED; closing session`,
+        `Received inner service 0x${innerServiceType.toString(16)} while UNAUTHENTICATED; closing session`,
       );
       this.terminateWithStatus(SecureSessionStatus.STATUS_UNAUTHENTICATED, true);
       return null;
@@ -208,6 +208,7 @@ export class ServerSecureSession {
     return {
       innerFrame,
       userId: this._userId,
+      serviceType: innerServiceType,
     };
   }
 
@@ -333,12 +334,28 @@ export class ServerSecureSession {
   }
 
   private armTimer(ms: number): void {
-    this.clearTimer();
-    if (ms <= 0) return;
+    if (ms <= 0) {
+      this.clearTimer();
+      return;
+    }
+    this.timerDeadlineMs = Date.now() + ms;
+    if (this.sessionTimer === null || ms !== this.armedDurationMs) {
+      this.clearTimer();
+      this.armedDurationMs = ms;
+      this.scheduleSessionTimer(ms);
+    }
+  }
+
+  private scheduleSessionTimer(delayMs: number): void {
     this.sessionTimer = setTimeout(() => {
+      const remaining = this.timerDeadlineMs - Date.now();
+      if (remaining > 0) {
+        this.scheduleSessionTimer(remaining);
+        return;
+      }
       this.sessionTimer = null;
       this.handleTimerExpired();
-    }, ms);
+    }, delayMs);
   }
 
   private clearTimer(): void {
@@ -346,6 +363,7 @@ export class ServerSecureSession {
       clearTimeout(this.sessionTimer);
       this.sessionTimer = null;
     }
+    this.armedDurationMs = 0;
   }
 
   private clearSecrets(): void {

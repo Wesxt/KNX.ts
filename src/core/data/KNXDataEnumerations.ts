@@ -594,9 +594,52 @@ export const OWN_METHOD_ENUMERATIONS = {
 } as const satisfies Record<number, DptEnumeration>;
 
 /** Enumeración de un DPT que se decodifica a un texto, por número interno. undefined si el DPT no es de ese tipo */
-export const enumerationTable = (dptNum: number): DptEnumeration | undefined =>
-  Object.hasOwn(DPT_ENUMERATIONS, dptNum)
-    ? DPT_ENUMERATIONS[dptNum as keyof typeof DPT_ENUMERATIONS]
-    : Object.hasOwn(OWN_METHOD_ENUMERATIONS, dptNum)
-      ? OWN_METHOD_ENUMERATIONS[dptNum as keyof typeof OWN_METHOD_ENUMERATIONS]
-      : undefined;
+export const DPT_ENUMERATIONS_MAP: ReadonlyMap<number, DptEnumeration> = new Map(
+  Object.entries(DPT_ENUMERATIONS).map(([k, v]) => [Number(k), v]),
+);
+
+export const OWN_METHOD_ENUMERATIONS_MAP: ReadonlyMap<number, DptEnumeration> = new Map(
+  Object.entries(OWN_METHOD_ENUMERATIONS).map(([k, v]) => [Number(k), v]),
+);
+
+const ENUMERATION_TABLE_MAP: ReadonlyMap<number, DptEnumeration> = new Map([
+  ...DPT_ENUMERATIONS_MAP,
+  ...OWN_METHOD_ENUMERATIONS_MAP,
+]);
+
+const ENUMERATION_CODES_MAP = new WeakMap<DptEnumeration, readonly number[]>();
+const ENUMERATION_REVERSE_MAP = new Map<number, ReadonlyMap<string, number>>();
+const ENUMERATION_EXPECTED_MAP = new Map<number, string>();
+
+for (const [dptNum, values] of ENUMERATION_TABLE_MAP) {
+  const keys = Object.keys(values);
+  const codes = keys.map(Number);
+  ENUMERATION_CODES_MAP.set(values, codes);
+
+  const reverse = new Map<string, number>();
+  const expectedParts: string[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const code = codes[i];
+    const text = values[code];
+    reverse.set(text, code);
+    expectedParts.push(JSON.stringify(text));
+  }
+  ENUMERATION_REVERSE_MAP.set(dptNum, reverse);
+  ENUMERATION_EXPECTED_MAP.set(dptNum, `a code or one of these texts: ${expectedParts.join(", ")}`);
+}
+
+export const enumerationTable = (dptNum: number): DptEnumeration | undefined => ENUMERATION_TABLE_MAP.get(dptNum);
+
+export const enumerationCodes = (values: DptEnumeration): readonly number[] => {
+  let codes = ENUMERATION_CODES_MAP.get(values);
+  if (codes === undefined) {
+    codes = Object.keys(values).map(Number);
+    ENUMERATION_CODES_MAP.set(values, codes);
+  }
+  return codes;
+};
+
+export const enumerationReverseMap = (dptNum: number): ReadonlyMap<string, number> | undefined =>
+  ENUMERATION_REVERSE_MAP.get(dptNum);
+
+export const enumerationExpectedMessage = (dptNum: number): string | undefined => ENUMERATION_EXPECTED_MAP.get(dptNum);

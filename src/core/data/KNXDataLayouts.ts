@@ -104,6 +104,7 @@ import {
   DptEnumeration,
   DRY_CONTACT,
   ENABLED_STAGES,
+  enumerationCodes,
   NEXT_DHW_MODE,
   NEXT_HVAC_MODE,
   OCCUPANCY_MODE,
@@ -917,3 +918,275 @@ export const DPT_LAYOUT_IDS = Object.keys(DPT_LAYOUTS).map(Number) as (keyof typ
 /** Datos del DPT compuesto Dpt */
 export type LayoutData<Dpt extends keyof typeof DPT_LAYOUTS> =
   (typeof DPT_LAYOUTS)[Dpt] extends DptLayout<infer T> ? T : never;
+
+export interface CompiledBitsetEntry {
+  readonly name: string;
+  readonly bitPos: number;
+  readonly relByte: number;
+  readonly bitMask: number;
+}
+
+export type CompiledDecodeField =
+  | { readonly kind: "unit"; readonly unit: string }
+  | { readonly kind: "bitset"; readonly entries: readonly CompiledBitsetEntry[] }
+  | { readonly kind: "channels"; readonly bitOffset: number; readonly bits: number; readonly name: string }
+  | {
+      readonly kind: "number";
+      readonly bitOffset: number;
+      readonly bits: number;
+      readonly name: string;
+      readonly signed: boolean;
+      readonly halfLimit: number;
+      readonly fullLimit: number;
+      readonly per: number;
+      readonly span: number;
+      readonly offset: number;
+    }
+  | {
+      readonly kind: "enumeration";
+      readonly bitOffset: number;
+      readonly bits: number;
+      readonly name: string;
+      readonly nameKey: string;
+      readonly values: DptEnumeration;
+    }
+  | {
+      readonly kind: "float";
+      readonly bitOffset: number;
+      readonly byteOffset: number;
+      readonly bits: 16 | 32;
+      readonly name: string;
+    }
+  | {
+      readonly kind: "text";
+      readonly bitOffset: number;
+      readonly byteOffset: number;
+      readonly byteLength: number;
+      readonly name: string;
+    }
+  | { readonly kind: "statusCommand"; readonly bitOffset: number; readonly byteOffset: number }
+  | {
+      readonly kind: "group";
+      readonly bitOffset: number;
+      readonly name: string;
+      readonly compiled: CompiledLayout;
+      readonly bits: number;
+      readonly count: number | undefined;
+    };
+
+export type CompiledEncodeField =
+  | { readonly kind: "bitset"; readonly entries: readonly CompiledBitsetEntry[] }
+  | { readonly kind: "channels"; readonly bitOffset: number; readonly bits: number; readonly name: string }
+  | {
+      readonly kind: "number";
+      readonly bitOffset: number;
+      readonly bits: number;
+      readonly name: string;
+      readonly per: number;
+      readonly span: number;
+      readonly offset: number;
+      readonly min: number;
+      readonly max: number;
+      readonly integer: boolean;
+    }
+  | {
+      readonly kind: "enumeration";
+      readonly bitOffset: number;
+      readonly bits: number;
+      readonly name: string;
+      readonly codes: readonly number[];
+    }
+  | {
+      readonly kind: "float";
+      readonly byteOffset: number;
+      readonly bits: 16 | 32;
+      readonly name: string;
+      readonly min: number;
+      readonly max: number;
+    }
+  | {
+      readonly kind: "text";
+      readonly byteOffset: number;
+      readonly maxBytes: number;
+      readonly name: string;
+    }
+  | { readonly kind: "statusCommand"; readonly bitOffset: number; readonly byteOffset: number }
+  | {
+      readonly kind: "group";
+      readonly bitOffset: number;
+      readonly name: string;
+      readonly compiled: CompiledLayout;
+      readonly bits: number;
+      readonly count: number | undefined;
+    };
+
+export interface CompiledLayout {
+  readonly bits: number;
+  readonly byteLength: number;
+  readonly decodeFields: readonly CompiledDecodeField[];
+  readonly encodeFields: readonly CompiledEncodeField[];
+  readonly check?: (data: any) => { property: string; expected: string } | undefined;
+}
+
+const COMPILED_LAYOUT_CACHE = new WeakMap<DptLayout<any>, CompiledLayout>();
+
+export const getCompiledLayout = (layout: DptLayout<any>): CompiledLayout => {
+  const existing = COMPILED_LAYOUT_CACHE.get(layout);
+  if (existing !== undefined) return existing;
+
+  const decodeFields: CompiledDecodeField[] = [];
+  const encodeFields: CompiledEncodeField[] = [];
+  const placeholder: CompiledLayout = {
+    bits: layout.bits,
+    byteLength: layout.bits / 8,
+    decodeFields,
+    encodeFields,
+    check: layout.check,
+  };
+  COMPILED_LAYOUT_CACHE.set(layout, placeholder);
+
+  let bitOffset = 0;
+  for (const field of layout.fields) {
+    switch (field.kind) {
+      case "reserved":
+        break;
+      case "unit":
+        decodeFields.push({ kind: "unit", unit: field.unit });
+        break;
+      case "bitset": {
+        const entries: CompiledBitsetEntry[] = [];
+        for (let n = 0; n < field.names.length; n++) {
+          const name = field.names[n];
+          if (name !== null) {
+            const bitPos = bitOffset + field.bits - 1 - n;
+            entries.push({
+              name,
+              bitPos,
+              relByte: bitPos >> 3,
+              bitMask: 1 << (7 - (bitPos & 7)),
+            });
+          }
+        }
+        decodeFields.push({ kind: "bitset", entries });
+        encodeFields.push({ kind: "bitset", entries });
+        break;
+      }
+      case "channels":
+        decodeFields.push({ kind: "channels", bitOffset, bits: field.bits, name: field.name });
+        encodeFields.push({ kind: "channels", bitOffset, bits: field.bits, name: field.name });
+        break;
+      case "number":
+        decodeFields.push({
+          kind: "number",
+          bitOffset,
+          bits: field.bits,
+          name: field.name,
+          signed: field.signed,
+          halfLimit: 2 ** (field.bits - 1),
+          fullLimit: 2 ** field.bits,
+          per: field.per,
+          span: field.span,
+          offset: field.offset,
+        });
+        encodeFields.push({
+          kind: "number",
+          bitOffset,
+          bits: field.bits,
+          name: field.name,
+          per: field.per,
+          span: field.span,
+          offset: field.offset,
+          min: field.min,
+          max: field.max,
+          integer: field.integer,
+        });
+        break;
+      case "enumeration":
+        decodeFields.push({
+          kind: "enumeration",
+          bitOffset,
+          bits: field.bits,
+          name: field.name,
+          nameKey: `${field.name}Name`,
+          values: field.values,
+        });
+        encodeFields.push({
+          kind: "enumeration",
+          bitOffset,
+          bits: field.bits,
+          name: field.name,
+          codes: enumerationCodes(field.values),
+        });
+        break;
+      case "float":
+        decodeFields.push({
+          kind: "float",
+          bitOffset,
+          byteOffset: bitOffset >> 3,
+          bits: field.bits,
+          name: field.name,
+        });
+        encodeFields.push({
+          kind: "float",
+          byteOffset: bitOffset >> 3,
+          bits: field.bits,
+          name: field.name,
+          min: field.min,
+          max: field.max,
+        });
+        break;
+      case "text":
+        decodeFields.push({
+          kind: "text",
+          bitOffset,
+          byteOffset: bitOffset >> 3,
+          byteLength: field.bits >> 3,
+          name: field.name,
+        });
+        encodeFields.push({
+          kind: "text",
+          byteOffset: bitOffset >> 3,
+          maxBytes: (field.bits >> 3) - 1,
+          name: field.name,
+        });
+        break;
+      case "statusCommand":
+        decodeFields.push({ kind: "statusCommand", bitOffset, byteOffset: bitOffset >> 3 });
+        encodeFields.push({ kind: "statusCommand", bitOffset, byteOffset: bitOffset >> 3 });
+        break;
+      case "group": {
+        const compiled = getCompiledLayout(field.layout);
+        decodeFields.push({
+          kind: "group",
+          bitOffset,
+          name: field.name,
+          compiled,
+          bits: field.layout.bits,
+          count: field.count,
+        });
+        encodeFields.push({
+          kind: "group",
+          bitOffset,
+          name: field.name,
+          compiled,
+          bits: field.layout.bits,
+          count: field.count,
+        });
+        break;
+      }
+    }
+    bitOffset += field.bits;
+  }
+
+  return placeholder;
+};
+
+export const DPT_LAYOUT_MAP: ReadonlyMap<number, DptLayout<any>> = new Map(
+  Object.entries(DPT_LAYOUTS).map(([k, v]) => [Number(k), v]),
+);
+
+export const COMPILED_DPT_LAYOUT_MAP: ReadonlyMap<number, CompiledLayout> = new Map(
+  Object.entries(DPT_LAYOUTS).map(([k, v]) => [Number(k), getCompiledLayout(v)]),
+);
+
+export const COMPILED_STATUS_LAYOUT: CompiledLayout = getCompiledLayout(STATUS);

@@ -11,7 +11,6 @@ import {
   SESSION_AUTH_B0,
   SESSION_AUTH_CTR0,
 } from "../security/KnxCcm";
-import { xorPublicKeys } from "../security/KnxSecureKeys";
 
 export const SECURE_WRAPPER_OVERHEAD = 38; // Header(6) + SessionID(2) + Seq(6) + Serial(6) + Tag(2) + MAC(16)
 export const SECURE_WRAPPER_MIN_LENGTH = 44; // 38 + minimum 6-byte inner KNXnet/IP Header
@@ -21,18 +20,39 @@ export const SESSION_AUTHENTICATE_LENGTH = 24;
 export const SESSION_STATUS_LENGTH = 8;
 export const TIMER_NOTIFY_LENGTH = 36;
 
+const TWO_POW_32 = 0x100000000;
+const TIMER_NOTIFY_HEADER = Buffer.from([
+  KNXnetIPHeader.HEADER_SIZE_10,
+  KNXnetIPHeader.KNXNETIP_VERSION_10,
+  (KNXnetIPServiceType.TIMER_NOTIFY >> 8) & 0xff,
+  KNXnetIPServiceType.TIMER_NOTIFY & 0xff,
+  0x00,
+  TIMER_NOTIFY_LENGTH,
+]);
+
+export function writeUInt48BEInto(buf: Buffer, offset: number, value: bigint | number): void {
+  if (typeof value === "number") {
+    const val = Math.floor(value);
+    const high = Math.floor(val / TWO_POW_32);
+    const low = val >>> 0;
+    buf.writeUInt16BE(high & 0xffff, offset);
+    buf.writeUInt32BE(low, offset + 2);
+    return;
+  }
+  buf.writeUInt16BE(Number((value >> 32n) & 0xffffn), offset);
+  buf.writeUInt32BE(Number(value & 0xffffffffn), offset + 2);
+}
+
 export function writeUInt48BE(value: bigint | number): Buffer {
   const buf = Buffer.alloc(6);
-  const big = typeof value === "bigint" ? value : BigInt(Math.floor(value));
-  buf.writeUInt16BE(Number((big >> 32n) & 0xffffn), 0);
-  buf.writeUInt32BE(Number(big & 0xffffffffn), 2);
+  writeUInt48BEInto(buf, 0, value);
   return buf;
 }
 
 export function readUInt48BE(buffer: Buffer, offset: number = 0): bigint {
-  const high = BigInt(buffer.readUInt16BE(offset));
-  const low = BigInt(buffer.readUInt32BE(offset + 2));
-  return (high << 32n) | low;
+  const high = buffer.readUInt16BE(offset);
+  const low = buffer.readUInt32BE(offset + 2);
+  return BigInt(high * TWO_POW_32 + low);
 }
 
 /**
@@ -52,19 +72,20 @@ export class SessionRequest {
 
   public toBuffer(): Buffer {
     const hpaiBuf = this.hpai.toBuffer();
-    const header = new KNXnetIPHeader(
-      KNXnetIPServiceType.SESSION_REQUEST,
-      KNXnetIPHeader.HEADER_SIZE_10 + hpaiBuf.length + 32,
-    );
-    return Buffer.concat([header.toBuffer(), hpaiBuf, this.clientPublicKey]);
+    const totalLength = KNXnetIPHeader.HEADER_SIZE_10 + hpaiBuf.length + 32;
+    const out = Buffer.alloc(totalLength);
+    KNXnetIPHeader.writeTo(out, 0, KNXnetIPServiceType.SESSION_REQUEST, totalLength);
+    hpaiBuf.copy(out, 6);
+    this.clientPublicKey.copy(out, 6 + hpaiBuf.length, 0, 32);
+    return out;
   }
 
   public static fromBuffer(buffer: Buffer, strictTcpRouteBack: boolean = true): SessionRequest {
     if (buffer.length !== SESSION_REQUEST_LENGTH) {
       throw new Error(`Invalid SESSION_REQUEST length: ${buffer.length} (expected ${SESSION_REQUEST_LENGTH})`);
     }
-    const header = KNXnetIPHeader.fromBuffer(buffer);
-    if (header.serviceType !== KNXnetIPServiceType.SESSION_REQUEST || header.totalLength !== SESSION_REQUEST_LENGTH) {
+    const packed = KNXnetIPHeader.validateAndRead(buffer, 0);
+    if (packed >>> 16 !== KNXnetIPServiceType.SESSION_REQUEST || (packed & 0xffff) !== SESSION_REQUEST_LENGTH) {
       throw new Error("Invalid SESSION_REQUEST header");
     }
     const hpai = HPAI.fromBuffer(buffer.subarray(6, 14));
@@ -108,37 +129,41 @@ export class SessionResponse {
     clientPublicKey: Buffer,
     deviceAuthCode16: Buffer,
   ): SessionResponse {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.SESSION_RESPONSE, SESSION_RESPONSE_LENGTH);
-    const sidBuf = Buffer.alloc(2);
-    sidBuf.writeUInt16BE(sessionId, 0);
-    const xorKeys = xorPublicKeys(clientPublicKey, serverPublicKey);
-    const aad = Buffer.concat([header.toBuffer(), sidBuf, xorKeys]);
+    const aad = Buffer.alloc(40);
+    KNXnetIPHeader.writeTo(aad, 0, KNXnetIPServiceType.SESSION_RESPONSE, SESSION_RESPONSE_LENGTH);
+    aad.writeUInt16BE(sessionId, 6);
+    for (let i = 0; i < 32; i++) {
+      aad[8 + i] = clientPublicKey[i] ^ serverPublicKey[i];
+    }
     const mac = ccmComputeAuthMac(deviceAuthCode16, aad, SESSION_AUTH_CTR0, SESSION_AUTH_B0);
     return new SessionResponse(sessionId, serverPublicKey, mac);
   }
 
   public verifyMac(clientPublicKey: Buffer, deviceAuthCode16: Buffer): boolean {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.SESSION_RESPONSE, SESSION_RESPONSE_LENGTH);
-    const sidBuf = Buffer.alloc(2);
-    sidBuf.writeUInt16BE(this.sessionId, 0);
-    const xorKeys = xorPublicKeys(clientPublicKey, this.serverPublicKey);
-    const aad = Buffer.concat([header.toBuffer(), sidBuf, xorKeys]);
+    const aad = Buffer.alloc(40);
+    KNXnetIPHeader.writeTo(aad, 0, KNXnetIPServiceType.SESSION_RESPONSE, SESSION_RESPONSE_LENGTH);
+    aad.writeUInt16BE(this.sessionId, 6);
+    for (let i = 0; i < 32; i++) {
+      aad[8 + i] = clientPublicKey[i] ^ this.serverPublicKey[i];
+    }
     return ccmVerifyAuthMac(deviceAuthCode16, aad, this.mac, SESSION_AUTH_CTR0, SESSION_AUTH_B0);
   }
 
   public toBuffer(): Buffer {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.SESSION_RESPONSE, SESSION_RESPONSE_LENGTH);
-    const sidBuf = Buffer.alloc(2);
-    sidBuf.writeUInt16BE(this.sessionId, 0);
-    return Buffer.concat([header.toBuffer(), sidBuf, this.serverPublicKey, this.mac]);
+    const out = Buffer.alloc(SESSION_RESPONSE_LENGTH);
+    KNXnetIPHeader.writeTo(out, 0, KNXnetIPServiceType.SESSION_RESPONSE, SESSION_RESPONSE_LENGTH);
+    out.writeUInt16BE(this.sessionId, 6);
+    this.serverPublicKey.copy(out, 8, 0, 32);
+    this.mac.copy(out, 40, 0, 16);
+    return out;
   }
 
   public static fromBuffer(buffer: Buffer): SessionResponse {
     if (buffer.length !== SESSION_RESPONSE_LENGTH) {
       throw new Error(`Invalid SESSION_RESPONSE length: ${buffer.length} (expected ${SESSION_RESPONSE_LENGTH})`);
     }
-    const header = KNXnetIPHeader.fromBuffer(buffer);
-    if (header.serviceType !== KNXnetIPServiceType.SESSION_RESPONSE || header.totalLength !== SESSION_RESPONSE_LENGTH) {
+    const packed = KNXnetIPHeader.validateAndRead(buffer, 0);
+    if (packed >>> 16 !== KNXnetIPServiceType.SESSION_RESPONSE || (packed & 0xffff) !== SESSION_RESPONSE_LENGTH) {
       throw new Error("Invalid SESSION_RESPONSE header");
     }
     const sessionId = buffer.readUInt16BE(6);
@@ -172,23 +197,35 @@ export class SessionAuthenticate {
     serverPublicKey: Buffer,
     userPasswordHash16: Buffer,
   ): SessionAuthenticate {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.SESSION_AUTHENTICATE, SESSION_AUTHENTICATE_LENGTH);
-    const xorKeys = xorPublicKeys(clientPublicKey, serverPublicKey);
-    const aad = Buffer.concat([header.toBuffer(), Buffer.from([0x00, userId]), xorKeys]);
+    const aad = Buffer.alloc(40);
+    KNXnetIPHeader.writeTo(aad, 0, KNXnetIPServiceType.SESSION_AUTHENTICATE, SESSION_AUTHENTICATE_LENGTH);
+    aad[6] = 0x00;
+    aad[7] = userId;
+    for (let i = 0; i < 32; i++) {
+      aad[8 + i] = clientPublicKey[i] ^ serverPublicKey[i];
+    }
     const mac = ccmComputeAuthMac(userPasswordHash16, aad, SESSION_AUTH_CTR0, SESSION_AUTH_B0);
     return new SessionAuthenticate(userId, mac);
   }
 
   public verifyMac(clientPublicKey: Buffer, serverPublicKey: Buffer, userPasswordHash16: Buffer): boolean {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.SESSION_AUTHENTICATE, SESSION_AUTHENTICATE_LENGTH);
-    const xorKeys = xorPublicKeys(clientPublicKey, serverPublicKey);
-    const aad = Buffer.concat([header.toBuffer(), Buffer.from([0x00, this.userId]), xorKeys]);
+    const aad = Buffer.alloc(40);
+    KNXnetIPHeader.writeTo(aad, 0, KNXnetIPServiceType.SESSION_AUTHENTICATE, SESSION_AUTHENTICATE_LENGTH);
+    aad[6] = 0x00;
+    aad[7] = this.userId;
+    for (let i = 0; i < 32; i++) {
+      aad[8 + i] = clientPublicKey[i] ^ serverPublicKey[i];
+    }
     return ccmVerifyAuthMac(userPasswordHash16, aad, this.mac, SESSION_AUTH_CTR0, SESSION_AUTH_B0);
   }
 
   public toBuffer(): Buffer {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.SESSION_AUTHENTICATE, SESSION_AUTHENTICATE_LENGTH);
-    return Buffer.concat([header.toBuffer(), Buffer.from([0x00, this.userId]), this.mac]);
+    const out = Buffer.alloc(SESSION_AUTHENTICATE_LENGTH);
+    KNXnetIPHeader.writeTo(out, 0, KNXnetIPServiceType.SESSION_AUTHENTICATE, SESSION_AUTHENTICATE_LENGTH);
+    out[6] = 0x00;
+    out[7] = this.userId;
+    this.mac.copy(out, 8, 0, 16);
+    return out;
   }
 
   public static fromBuffer(buffer: Buffer): SessionAuthenticate {
@@ -197,18 +234,18 @@ export class SessionAuthenticate {
         `Invalid SESSION_AUTHENTICATE length: ${buffer.length} (expected ${SESSION_AUTHENTICATE_LENGTH})`,
       );
     }
-    const header = KNXnetIPHeader.fromBuffer(buffer);
+    const packed = KNXnetIPHeader.validateAndRead(buffer, 0);
     if (
-      header.serviceType !== KNXnetIPServiceType.SESSION_AUTHENTICATE ||
-      header.totalLength !== SESSION_AUTHENTICATE_LENGTH
+      packed >>> 16 !== KNXnetIPServiceType.SESSION_AUTHENTICATE ||
+      (packed & 0xffff) !== SESSION_AUTHENTICATE_LENGTH
     ) {
       throw new Error("Invalid SESSION_AUTHENTICATE header");
     }
-    const reserved = buffer.readUInt8(6);
+    const reserved = buffer[6];
     if (reserved !== 0x00) {
       throw new Error(`Invalid SESSION_AUTHENTICATE reserved byte: 0x${reserved.toString(16)}`);
     }
-    const userId = buffer.readUInt8(7);
+    const userId = buffer[7];
     const mac = buffer.subarray(8, 24);
     return new SessionAuthenticate(userId, mac);
   }
@@ -223,22 +260,25 @@ export class SessionStatus {
   constructor(public readonly status: SecureSessionStatus) {}
 
   public toBuffer(): Buffer {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.SESSION_STATUS, SESSION_STATUS_LENGTH);
-    return Buffer.concat([header.toBuffer(), Buffer.from([this.status & 0xff, 0x00])]);
+    const out = Buffer.alloc(SESSION_STATUS_LENGTH);
+    KNXnetIPHeader.writeTo(out, 0, KNXnetIPServiceType.SESSION_STATUS, SESSION_STATUS_LENGTH);
+    out[6] = this.status & 0xff;
+    out[7] = 0x00;
+    return out;
   }
 
   public static fromBuffer(buffer: Buffer): SessionStatus {
     if (buffer.length !== SESSION_STATUS_LENGTH && buffer.length !== 7) {
       throw new Error(`Invalid SESSION_STATUS length: ${buffer.length} (expected 8 or 7)`);
     }
-    const header = KNXnetIPHeader.fromBuffer(buffer);
-    if (header.serviceType !== KNXnetIPServiceType.SESSION_STATUS || header.totalLength !== buffer.length) {
+    const packed = KNXnetIPHeader.validateAndRead(buffer, 0);
+    if (packed >>> 16 !== KNXnetIPServiceType.SESSION_STATUS || (packed & 0xffff) !== buffer.length) {
       throw new Error("Invalid SESSION_STATUS header");
     }
-    if (buffer.length === 8 && buffer.readUInt8(7) !== 0x00) {
+    if (buffer.length === 8 && buffer[7] !== 0x00) {
       throw new Error("Invalid SESSION_STATUS reserved byte");
     }
-    return new SessionStatus(buffer.readUInt8(6) as SecureSessionStatus);
+    return new SessionStatus(buffer[6] as SecureSessionStatus);
   }
 }
 
@@ -267,33 +307,52 @@ export class TimerNotify {
     messageTag: Buffer,
     backboneKey16: Buffer,
   ): TimerNotify {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.TIMER_NOTIFY, TIMER_NOTIFY_LENGTH);
-    const timerBuf = writeUInt48BE(timerValue);
-    const b0 = buildNonceB0(timerBuf, serialNumber, messageTag, 0);
-    const ctr0 = buildNonceCtr0(timerBuf, serialNumber, messageTag);
-    const mac = ccmComputeAuthMac(backboneKey16, header.toBuffer(), ctr0, b0);
+    if (serialNumber.length !== 6) throw new Error("serialNumber must be 6 bytes");
+    if (messageTag.length !== 2) throw new Error("messageTag must be 2 bytes");
+    const b0 = Buffer.alloc(16);
+    writeUInt48BEInto(b0, 0, timerValue);
+    serialNumber.copy(b0, 6, 0, 6);
+    messageTag.copy(b0, 12, 0, 2);
+    b0[14] = 0x00;
+    b0[15] = 0x00;
+    const ctr0 = Buffer.alloc(16);
+    b0.copy(ctr0, 0, 0, 14);
+    ctr0[14] = 0xff;
+    ctr0[15] = 0x00;
+    const mac = ccmComputeAuthMac(backboneKey16, TIMER_NOTIFY_HEADER, ctr0, b0);
     return new TimerNotify(timerValue, serialNumber, messageTag, mac);
   }
 
   public verifyMac(backboneKey16: Buffer): boolean {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.TIMER_NOTIFY, TIMER_NOTIFY_LENGTH);
-    const timerBuf = writeUInt48BE(this.timerValue);
-    const b0 = buildNonceB0(timerBuf, this.serialNumber, this.messageTag, 0);
-    const ctr0 = buildNonceCtr0(timerBuf, this.serialNumber, this.messageTag);
-    return ccmVerifyAuthMac(backboneKey16, header.toBuffer(), this.mac, ctr0, b0);
+    const b0 = Buffer.alloc(16);
+    writeUInt48BEInto(b0, 0, this.timerValue);
+    this.serialNumber.copy(b0, 6, 0, 6);
+    this.messageTag.copy(b0, 12, 0, 2);
+    b0[14] = 0x00;
+    b0[15] = 0x00;
+    const ctr0 = Buffer.alloc(16);
+    b0.copy(ctr0, 0, 0, 14);
+    ctr0[14] = 0xff;
+    ctr0[15] = 0x00;
+    return ccmVerifyAuthMac(backboneKey16, TIMER_NOTIFY_HEADER, this.mac, ctr0, b0);
   }
 
   public toBuffer(): Buffer {
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.TIMER_NOTIFY, TIMER_NOTIFY_LENGTH);
-    return Buffer.concat([header.toBuffer(), writeUInt48BE(this.timerValue), this.serialNumber, this.messageTag, this.mac]);
+    const out = Buffer.alloc(TIMER_NOTIFY_LENGTH);
+    KNXnetIPHeader.writeTo(out, 0, KNXnetIPServiceType.TIMER_NOTIFY, TIMER_NOTIFY_LENGTH);
+    writeUInt48BEInto(out, 6, this.timerValue);
+    this.serialNumber.copy(out, 12, 0, 6);
+    this.messageTag.copy(out, 18, 0, 2);
+    this.mac.copy(out, 20, 0, 16);
+    return out;
   }
 
   public static fromBuffer(buffer: Buffer): TimerNotify {
     if (buffer.length !== TIMER_NOTIFY_LENGTH) {
       throw new Error(`Invalid TIMER_NOTIFY length: ${buffer.length} (expected ${TIMER_NOTIFY_LENGTH})`);
     }
-    const header = KNXnetIPHeader.fromBuffer(buffer);
-    if (header.serviceType !== KNXnetIPServiceType.TIMER_NOTIFY || header.totalLength !== TIMER_NOTIFY_LENGTH) {
+    const packed = KNXnetIPHeader.validateAndRead(buffer, 0);
+    if (packed >>> 16 !== KNXnetIPServiceType.TIMER_NOTIFY || (packed & 0xffff) !== TIMER_NOTIFY_LENGTH) {
       throw new Error("Invalid TIMER_NOTIFY header");
     }
     const timerValue = readUInt48BE(buffer, 6);
@@ -321,6 +380,16 @@ export interface UnwrappedSecureFrame {
   innerFrame: Buffer;
 }
 
+export interface ParsedSecureWrapperHeader {
+  totalLength: number;
+  sessionId: number;
+  sequenceNumber: bigint;
+  serialNumber: Buffer;
+  messageTag: Buffer;
+  ciphertext: Buffer;
+  mac: Buffer;
+}
+
 /**
  * SECURE_WRAPPER (0x0950) frame (03_08_09 §2.2.1.3).
  */
@@ -337,6 +406,12 @@ export class SecureWrapper {
     if (innerFrame.length < KNXnetIPHeader.HEADER_SIZE_10) {
       throw new Error(`Inner KNXnet/IP frame too short: ${innerFrame.length}`);
     }
+    if (serialNumber.length !== 6) {
+      throw new Error("serialNumber must be 6 bytes");
+    }
+    if (messageTag.length !== 2) {
+      throw new Error("messageTag must be 2 bytes");
+    }
     // Nested SECURE_WRAPPER is forbidden (03_08_09 §2.2.1.2.2.2)
     const innerService = innerFrame.readUInt16BE(2);
     if (innerService === KNXnetIPServiceType.SECURE_WRAPPER) {
@@ -344,50 +419,49 @@ export class SecureWrapper {
     }
 
     const totalLength = SECURE_WRAPPER_OVERHEAD + innerFrame.length;
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.SECURE_WRAPPER, totalLength);
-    const sidBuf = Buffer.alloc(2);
-    sidBuf.writeUInt16BE(sessionId, 0);
+    const out = Buffer.alloc(totalLength);
+    KNXnetIPHeader.writeTo(out, 0, KNXnetIPServiceType.SECURE_WRAPPER, totalLength);
+    out.writeUInt16BE(sessionId, 6);
+    writeUInt48BEInto(out, 8, sequenceNumber);
+    serialNumber.copy(out, 14, 0, 6);
+    messageTag.copy(out, 20, 0, 2);
 
-    const seqBuf = writeUInt48BE(sequenceNumber);
-    const aad = Buffer.concat([header.toBuffer(), sidBuf]);
+    const aad = out.subarray(0, 8);
+    const seqBuf = out.subarray(8, 14);
     const b0 = buildNonceB0(seqBuf, serialNumber, messageTag, innerFrame.length);
     const ctr0 = buildNonceCtr0(seqBuf, serialNumber, messageTag);
 
     const { ciphertext, mac } = ccmEncrypt(key, ctr0, b0, aad, innerFrame);
-    return Buffer.concat([header.toBuffer(), sidBuf, seqBuf, serialNumber, messageTag, ciphertext, mac]);
+    ciphertext.copy(out, 22);
+    mac.copy(out, totalLength - 16);
+    return out;
   }
 
   /**
-   * Parses the unencrypted header and security metadata of a SECURE_WRAPPER without decrypting it yet.
-   * Useful for checking session ID and unicast sequence number before MAC evaluation (03_08_09 §2.2.1.3.3).
+   * Zero-copy view variant of `parseHeader` returning `.subarray(...)` slices for `serialNumber` and `messageTag`.
+   * Callers must treat returned views as read-only.
    */
-  public static parseHeader(buffer: Buffer): {
-    totalLength: number;
-    sessionId: number;
-    sequenceNumber: bigint;
-    serialNumber: Buffer;
-    messageTag: Buffer;
-    ciphertext: Buffer;
-    mac: Buffer;
-  } {
+  public static parseHeaderView(buffer: Buffer): ParsedSecureWrapperHeader {
     if (buffer.length < SECURE_WRAPPER_MIN_LENGTH) {
       throw new Error(
         `SECURE_WRAPPER too short: ${buffer.length} (minimum ${SECURE_WRAPPER_MIN_LENGTH} octets)`,
       );
     }
-    const header = KNXnetIPHeader.fromBuffer(buffer);
-    if (header.serviceType !== KNXnetIPServiceType.SECURE_WRAPPER || header.totalLength !== buffer.length) {
+    const packed = KNXnetIPHeader.validateAndRead(buffer, 0);
+    const serviceType = packed >>> 16;
+    const totalLength = packed & 0xffff;
+    if (serviceType !== KNXnetIPServiceType.SECURE_WRAPPER || totalLength !== buffer.length) {
       throw new Error("Invalid SECURE_WRAPPER header");
     }
     const sessionId = buffer.readUInt16BE(6);
     const sequenceNumber = readUInt48BE(buffer, 8);
-    const serialNumber = Buffer.from(buffer.subarray(14, 20));
-    const messageTag = Buffer.from(buffer.subarray(20, 22));
+    const serialNumber = buffer.subarray(14, 20);
+    const messageTag = buffer.subarray(20, 22);
     const ciphertext = buffer.subarray(22, buffer.length - 16);
     const mac = buffer.subarray(buffer.length - 16);
 
     return {
-      totalLength: header.totalLength,
+      totalLength,
       sessionId,
       sequenceNumber,
       serialNumber,
@@ -398,11 +472,31 @@ export class SecureWrapper {
   }
 
   /**
-   * Decrypts and verifies a SECURE_WRAPPER (0x0950) buffer.
-   * Throws an Error if the frame is malformed, MAC verification fails, or the inner frame is invalid/nested.
+   * Parses the unencrypted header and security metadata of a SECURE_WRAPPER without decrypting it yet.
+   * Useful for checking session ID and unicast sequence number before MAC evaluation (03_08_09 §2.2.1.3.3).
    */
-  public static unwrap(buffer: Buffer, key: Buffer): UnwrappedSecureFrame {
-    const parsed = SecureWrapper.parseHeader(buffer);
+  public static parseHeader(buffer: Buffer): ParsedSecureWrapperHeader {
+    const view = SecureWrapper.parseHeaderView(buffer);
+    return {
+      totalLength: view.totalLength,
+      sessionId: view.sessionId,
+      sequenceNumber: view.sequenceNumber,
+      serialNumber: Buffer.from(view.serialNumber),
+      messageTag: Buffer.from(view.messageTag),
+      ciphertext: view.ciphertext,
+      mac: view.mac,
+    };
+  }
+
+  /**
+   * Decrypts and verifies a SECURE_WRAPPER (0x0950) buffer given a pre-parsed header from `parseHeaderView` / `parseHeader`.
+   * Throws an Error if MAC verification fails or the inner frame is invalid/nested.
+   */
+  public static unwrapParsed(
+    buffer: Buffer,
+    key: Buffer,
+    parsed: ParsedSecureWrapperHeader,
+  ): UnwrappedSecureFrame {
     const seqBuf = buffer.subarray(8, 14);
     const aad = buffer.subarray(0, 8); // Header(6) + SessionID(2)
     const b0 = buildNonceB0(seqBuf, parsed.serialNumber, parsed.messageTag, parsed.ciphertext.length);
@@ -414,20 +508,31 @@ export class SecureWrapper {
     }
 
     // Validate inner KNXnet/IP header and reject nested SECURE_WRAPPER
-    const innerHeader = KNXnetIPHeader.fromBuffer(innerFrame);
-    if (innerHeader.totalLength !== innerFrame.length) {
+    const innerPacked = KNXnetIPHeader.validateAndRead(innerFrame, 0);
+    const innerServiceType = innerPacked >>> 16;
+    const innerTotalLength = innerPacked & 0xffff;
+    if (innerTotalLength !== innerFrame.length) {
       throw new Error("Decrypted inner KNXnet/IP frame has mismatched totalLength");
     }
-    if (innerHeader.serviceType === KNXnetIPServiceType.SECURE_WRAPPER) {
+    if (innerServiceType === KNXnetIPServiceType.SECURE_WRAPPER) {
       throw new Error("Nested SECURE_WRAPPER frames are forbidden");
     }
 
     return {
       sessionId: parsed.sessionId,
       sequenceNumber: parsed.sequenceNumber,
-      serialNumber: parsed.serialNumber,
-      messageTag: parsed.messageTag,
+      serialNumber: Buffer.from(parsed.serialNumber),
+      messageTag: Buffer.from(parsed.messageTag),
       innerFrame,
     };
+  }
+
+  /**
+   * Decrypts and verifies a SECURE_WRAPPER (0x0950) buffer.
+   * Throws an Error if the frame is malformed, MAC verification fails, or the inner frame is invalid/nested.
+   */
+  public static unwrap(buffer: Buffer, key: Buffer): UnwrappedSecureFrame {
+    const parsed = SecureWrapper.parseHeaderView(buffer);
+    return SecureWrapper.unwrapParsed(buffer, key, parsed);
   }
 }

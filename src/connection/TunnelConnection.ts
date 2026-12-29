@@ -31,6 +31,7 @@ export class TunnelConnection {
 
   private readonly transport: TunnelTransportTarget;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private lastActivityMs: number = Date.now();
   private pendingAck: {
     packet: Buffer;
     timer: NodeJS.Timeout;
@@ -39,6 +40,7 @@ export class TunnelConnection {
   } | null = null;
 
   private queue: { packet: Buffer; seq: number; serviceType: KNXnetIPServiceType }[] = [];
+  private queueHead: number = 0;
   private isSending: boolean = false;
 
   // Rate limiting / Pacing state
@@ -94,25 +96,41 @@ export class TunnelConnection {
    * Resets the heartbeat timer. Should be called on any valid activity.
    */
   public resetHeartbeat(): void {
-    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    this.lastActivityMs = Date.now();
+    if (!this.heartbeatTimer && this.heartbeatTimeoutMs > 0) {
+      this.scheduleHeartbeat(this.heartbeatTimeoutMs);
+    }
+  }
+
+  private scheduleHeartbeat(delayMs: number): void {
     this.heartbeatTimer = setTimeout(() => {
+      const elapsed = Date.now() - this.lastActivityMs;
+      const remaining = this.heartbeatTimeoutMs - elapsed;
+      if (remaining > 0) {
+        this.scheduleHeartbeat(remaining);
+        return;
+      }
+      this.heartbeatTimer = null;
       this.logger.warn(`Heartbeat timeout`);
       this.onDisconnect(this.channelId, true);
-    }, this.heartbeatTimeoutMs);
+    }, delayMs);
   }
 
   /**
    * Enqueues a CEMI message to be sent to the client.
    */
   public enqueue(cemiBuffer: Buffer, serviceType: KNXnetIPServiceType): void {
+    const totalLen = 10 + cemiBuffer.length;
+
     if (this.transport.kind === "tcp") {
       // On TCP, sequence counters are ignored by the receiver (may be 0) and no ACK is expected (03_08_04 §2.6.2)
-      const tunnelHeader = Buffer.from([0x04, this.channelId, 0x00, 0x00]);
-      const responseHeader = new KNXnetIPHeader(
-        serviceType,
-        KNXnetIPHeader.HEADER_SIZE_10 + tunnelHeader.length + cemiBuffer.length,
-      );
-      const packet = Buffer.concat([responseHeader.toBuffer(), tunnelHeader, cemiBuffer]);
+      const packet = Buffer.alloc(totalLen);
+      KNXnetIPHeader.writeTo(packet, 0, serviceType, totalLen);
+      packet[6] = 0x04;
+      packet[7] = this.channelId;
+      packet[8] = 0x00;
+      packet[9] = 0x00;
+      cemiBuffer.copy(packet, 10);
       try {
         this.transport.sendPacket(packet);
       } catch (err: any) {
@@ -122,19 +140,20 @@ export class TunnelConnection {
       return;
     }
 
-    if (this.maxQueueSize > 0 && this.queue.length >= this.maxQueueSize) {
+    if (this.maxQueueSize > 0 && this.queue.length - this.queueHead >= this.maxQueueSize) {
       this.logger.warn(`Outgoing queue full. Dropping connection.`);
       this.onDisconnect(this.channelId, true);
       return;
     }
 
     const seq = this.sno;
-    const tunnelHeader = Buffer.from([0x04, this.channelId, seq, 0x00]);
-    const responseHeader = new KNXnetIPHeader(
-      serviceType,
-      KNXnetIPHeader.HEADER_SIZE_10 + tunnelHeader.length + cemiBuffer.length,
-    );
-    const packet = Buffer.concat([responseHeader.toBuffer(), tunnelHeader, cemiBuffer]);
+    const packet = Buffer.alloc(totalLen);
+    KNXnetIPHeader.writeTo(packet, 0, serviceType, totalLen);
+    packet[6] = 0x04;
+    packet[7] = this.channelId;
+    packet[8] = seq;
+    packet[9] = 0x00;
+    cemiBuffer.copy(packet, 10);
 
     this.queue.push({ packet, seq, serviceType });
     this.sno = (this.sno + 1) % 256;
@@ -143,10 +162,14 @@ export class TunnelConnection {
   }
 
   private processQueue(): void {
-    if (this.isSending || this.queue.length === 0) return;
+    if (this.isSending || this.queueHead >= this.queue.length) return;
 
     this.isSending = true;
-    const item = this.queue.shift()!;
+    const item = this.queue[this.queueHead++];
+    if (this.queueHead > 32 && this.queueHead * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.queueHead);
+      this.queueHead = 0;
+    }
     this.sendWithRetry(item.packet, item.seq, false);
   }
 
@@ -243,6 +266,7 @@ export class TunnelConnection {
     this.heartbeatTimer = null;
     this.pendingAck = null;
     this.queue = [];
+    this.queueHead = 0;
     this.isSending = false;
     this.featureInfoEnabled = false;
   }

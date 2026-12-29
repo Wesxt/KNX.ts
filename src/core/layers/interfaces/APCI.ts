@@ -58,7 +58,10 @@ export class APCI {
    * Devuelve el APCI como Buffer (2 octeto).
    */
   toBuffer(): Buffer {
-    return Buffer.from([this._value >> 8, this._value & 0xff]);
+    const buffer = Buffer.alloc(2);
+    buffer[0] = (this._value >> 8) & 0xff;
+    buffer[1] = this._value & 0xff;
+    return buffer;
   }
 
   /**

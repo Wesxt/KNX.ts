@@ -169,8 +169,16 @@ export class DeviceConfigSession {
   } = {};
 
   private evaluated!: EvaluatedApplicationState;
-  private cachedUiState: DeviceUiState | null = null;
-  private cachedUiStateIncludeAccessNone = false;
+  private cachedUiStateDefault: DeviceUiState | null = null;
+  private cachedUiStateWithAccessNone: DeviceUiState | null = null;
+  private cachedCatalogSummary: DeviceCatalogSummary | null = null;
+  private cachedCatalogTotalParams = -1;
+  private cachedCatalogTotalComObjs = -1;
+  private optionsByParamTypeId = new Map<string, UiParameterOption[]>();
+  private cachedSessionGroupKeys: Map<number, Buffer> | null = null;
+  private cachedRefsByParamId: Map<string, string[]> | null = null;
+  private cachedParamsByName: Map<string, KnxParameterDef[]> | null = null;
+  private cachedAllComObjectsByKey: Map<string, number> | null = null;
   private moduleArgNamesByInstanceKey = new Map<string, Map<string, number>>();
   private moduleInstanceKeysLongestFirst: string[] = [];
   private hasInvalidDraftGroupAddress = false;
@@ -307,43 +315,57 @@ export class DeviceConfigSession {
   }
 
   private recompute(): void {
-    const cfg = this.toDeviceConfig();
+    const parameters: Record<string, string> = {};
+    for (const [k, v] of this.parameterOverrides.entries()) {
+      parameters[k] = v;
+    }
+
     const invalidGaWarnings: string[] = [];
-    // Filter malformed draft Group Addresses during live UI evaluation so web apps can display validation errors gracefully
-    if (cfg.groupLinks) {
-      const safeLinks: Record<string, GroupObjectLinkSpec> = {};
-      for (const [k, rawSpec] of Object.entries(cfg.groupLinks)) {
-        const spec = normalizeLinkSpec(rawSpec);
+    let safeLinks: Record<string, GroupObjectLinkSpec> | undefined;
+    if (this.groupLinks.size > 0) {
+      safeLinks = {};
+      for (const [k, spec] of this.groupLinks.entries()) {
         let sending = spec.sending;
         if (sending && !KNXHelper.isValidGroupAddress(sending)) {
           invalidGaWarnings.push(`Invalid KNX Group Address "${sending}" on ComObject "${k}"`);
           sending = undefined;
         }
-        const listening: string[] = [];
-        for (const ga of spec.listening ?? []) {
-          if (!KNXHelper.isValidGroupAddress(ga)) {
-            invalidGaWarnings.push(`Invalid KNX Group Address "${ga}" on ComObject "${k}"`);
-          } else {
-            listening.push(ga);
+        let listening: string[] | undefined;
+        if (spec.listening && spec.listening.length > 0) {
+          for (let i = 0; i < spec.listening.length; i++) {
+            const ga = spec.listening[i];
+            if (!KNXHelper.isValidGroupAddress(ga)) {
+              invalidGaWarnings.push(`Invalid KNX Group Address "${ga}" on ComObject "${k}"`);
+            } else {
+              if (!listening) listening = [];
+              listening.push(ga);
+            }
           }
         }
         safeLinks[k] = {
           ...(sending ? { sending } : {}),
-          ...(listening.length > 0 ? { listening } : {}),
+          ...(listening && listening.length > 0 ? { listening } : {}),
           ...(spec.flags ? { flags: spec.flags } : {}),
           ...(spec.security ? { security: spec.security } : {}),
         };
       }
-      cfg.groupLinks = safeLinks;
     }
 
-    this.evaluated = DynamicEvaluator.evaluate(this.app, cfg);
+    this.evaluated = DynamicEvaluator.evaluate(this.app, {
+      parameters,
+      groupLinks: safeLinks,
+      runParameterCalculations: this.compileOptions.runParameterCalculations,
+    });
     this.rebuildModuleTranslationIndex();
     this.hasInvalidDraftGroupAddress = invalidGaWarnings.length > 0;
     if (invalidGaWarnings.length > 0) {
       this.evaluated.warnings.push(...invalidGaWarnings);
     }
-    this.cachedUiState = null;
+    this.cachedUiStateDefault = null;
+    this.cachedUiStateWithAccessNone = null;
+    this.cachedRefsByParamId = null;
+    this.cachedParamsByName = null;
+    this.cachedAllComObjectsByKey = null;
   }
 
   private rebuildModuleTranslationIndex(): void {
@@ -487,12 +509,22 @@ export class DeviceConfigSession {
    * Returns static catalog metadata (product info, supported languages, table capacities, security capabilities).
    */
   public getCatalogSummary(): DeviceCatalogSummary {
+    const totalParameters = this.evaluated.allParameters.size;
+    const totalComObjects = this.evaluated.allComObjects.size;
+    if (
+      this.cachedCatalogSummary &&
+      this.cachedCatalogTotalParams === totalParameters &&
+      this.cachedCatalogTotalComObjs === totalComObjects
+    ) {
+      return this.cachedCatalogSummary;
+    }
+
     const translatedName = this.translate(this.app.id, "Name", this.app.name);
     const translatedDesc = this.translate(this.app.id, "VisibleDescription", this.app.visibleDescription ?? "");
     const maskVerDef = this.knxProd?.maskVersions.get(this.app.maskVersionId);
     const managementModel = resolveManagementModel(this.app.maskVersion, maskVerDef);
     const ext = this.app.extension;
-    return {
+    const summary: DeviceCatalogSummary = {
       sourceName: this.knxProd?.sourceName,
       applicationId: this.app.id,
       name: translatedName,
@@ -522,8 +554,8 @@ export class DeviceConfigSession {
       maxSecurityGroupKeyTableEntries: this.app.maxSecurityGroupKeyTableEntries,
       maxSecurityIndividualAddressEntries: this.app.maxSecurityIndividualAddressEntries,
       maxSecurityP2PKeyTableEntries: this.app.maxSecurityP2PKeyTableEntries,
-      totalParameters: this.evaluated.allParameters.size,
-      totalComObjects: this.evaluated.allComObjects.size,
+      totalParameters,
+      totalComObjects,
       hardware: (this.knxProd?.hardware ?? []).map((hw) => ({
         id: hw.id,
         name: hw.name,
@@ -535,6 +567,10 @@ export class DeviceConfigSession {
         })),
       })),
     };
+    this.cachedCatalogSummary = summary;
+    this.cachedCatalogTotalParams = totalParameters;
+    this.cachedCatalogTotalComObjs = totalComObjects;
+    return summary;
   }
 
   /**
@@ -546,8 +582,9 @@ export class DeviceConfigSession {
    */
   public getUiState(options: { includeAccessNone?: boolean } = {}): DeviceUiState {
     const includeAccessNone = options.includeAccessNone ?? false;
-    if (this.cachedUiState && this.cachedUiStateIncludeAccessNone === includeAccessNone) {
-      return this.cachedUiState;
+    const cached = includeAccessNone ? this.cachedUiStateWithAccessNone : this.cachedUiStateDefault;
+    if (cached) {
+      return cached;
     }
 
     const channels: UiChannelNode[] = [];
@@ -727,9 +764,11 @@ export class DeviceConfigSession {
 
           case "Choose": {
             const testVal = getRefValue(node.paramRefId);
+            const trimmed = testVal.trim();
+            const testNum = trimmed === "" ? null : Number.isFinite(Number(trimmed)) ? Number(trimmed) : null;
             let matchedAny = false;
             for (const w of node.whens) {
-              if (!w.isDefault && matchesWhenTest(testVal, w.test)) {
+              if (!w.isDefault && matchesWhenTest(testVal, w.test, testNum)) {
                 matchedAny = true;
                 walkNodes(w.children, repeatPrefix, currentChannel, currentBlock, currentItemsTarget);
               }
@@ -829,8 +868,11 @@ export class DeviceConfigSession {
       warnings: [...this.evaluated.warnings],
     };
 
-    this.cachedUiState = state;
-    this.cachedUiStateIncludeAccessNone = includeAccessNone;
+    if (includeAccessNone) {
+      this.cachedUiStateWithAccessNone = state;
+    } else {
+      this.cachedUiStateDefault = state;
+    }
     return state;
   }
 
@@ -880,18 +922,24 @@ export class DeviceConfigSession {
 
     if (detail) {
       switch (detail.kind) {
-        case "Restriction":
+        case "Restriction": {
           sizeInBit = detail.sizeInBit;
           uiHint = detail.uiHint;
-          options = detail.enumerations.map((e) => ({
-            id: e.id,
-            value: e.value,
-            label: this.translate(e.id, "Text", e.text),
-            ...(e.icon ? { icon: e.icon } : {}),
-            ...(e.pictureAlignment ? { pictureAlignment: e.pictureAlignment } : {}),
-            isBinary: detail.base === "BinaryValue" ? true : undefined,
-          }));
+          let cachedOpts = this.optionsByParamTypeId.get(param.parameterTypeId);
+          if (!cachedOpts) {
+            cachedOpts = detail.enumerations.map((e) => ({
+              id: e.id,
+              value: e.value,
+              label: this.translate(e.id, "Text", e.text),
+              ...(e.icon ? { icon: e.icon } : {}),
+              ...(e.pictureAlignment ? { pictureAlignment: e.pictureAlignment } : {}),
+              isBinary: detail.base === "BinaryValue" ? true : undefined,
+            }));
+            this.optionsByParamTypeId.set(param.parameterTypeId, cachedOpts);
+          }
+          options = cachedOpts;
           break;
+        }
         case "Number":
           sizeInBit = detail.sizeInBit;
           numberType = detail.numberType;
@@ -1026,30 +1074,49 @@ export class DeviceConfigSession {
     return false;
   }
 
-  private lookupGroupKey(ga: string, runtimeSecurity?: Partial<DeviceSecurityConfig>): Buffer | undefined {
-    const checkRecord = (rec?: Record<string, Buffer | string>): Buffer | undefined => {
-      if (!rec) return undefined;
-      try {
-        const targetInt = normalizeKeyringGroupAddress(ga).intValue;
-        for (const [k, v] of Object.entries(rec)) {
-          try {
-            if (normalizeKeyringGroupAddress(k).intValue === targetInt) {
-              return parseKey16(v, `groupKeys[${k}]`);
-            }
-          } catch {
-            // ignore malformed
-          }
+  private getSessionGroupKeysMap(): Map<number, Buffer> {
+    if (this.cachedSessionGroupKeys) return this.cachedSessionGroupKeys;
+    const map = new Map<number, Buffer>();
+    const rec = this.securityConfig.groupKeys;
+    if (rec) {
+      for (const [k, v] of Object.entries(rec)) {
+        try {
+          const intVal = normalizeKeyringGroupAddress(k).intValue;
+          map.set(intVal, parseKey16(v, `groupKeys[${k}]`));
+        } catch {
+          // ignore malformed
         }
-      } catch {
-        // ignore malformed
       }
-      return undefined;
-    };
+    }
+    this.cachedSessionGroupKeys = map;
+    return map;
+  }
 
-    const fromRuntime = checkRecord(runtimeSecurity?.groupKeys);
-    if (fromRuntime) return fromRuntime;
-    const fromSession = checkRecord(this.securityConfig.groupKeys);
-    if (fromSession) return fromSession;
+  private lookupGroupKey(ga: string, runtimeSecurity?: Partial<DeviceSecurityConfig>): Buffer | undefined {
+    let targetInt: number | undefined;
+    try {
+      targetInt = normalizeKeyringGroupAddress(ga).intValue;
+    } catch {
+      targetInt = undefined;
+    }
+
+    if (runtimeSecurity?.groupKeys && targetInt !== undefined) {
+      for (const [k, v] of Object.entries(runtimeSecurity.groupKeys)) {
+        try {
+          if (normalizeKeyringGroupAddress(k).intValue === targetInt) {
+            return parseKey16(v, `groupKeys[${k}]`);
+          }
+        } catch {
+          // ignore malformed
+        }
+      }
+    }
+
+    if (targetInt !== undefined) {
+      const fromSession = this.getSessionGroupKeysMap().get(targetInt);
+      if (fromSession) return fromSession;
+    }
+
     const kr = runtimeSecurity?.keyring ?? this.securityConfig.keyring;
     return kr?.getGroupKey(ga);
   }
@@ -1265,6 +1332,30 @@ export class DeviceConfigSession {
     };
   }
 
+  private ensureParameterAliasIndices(): void {
+    if (this.cachedRefsByParamId && this.cachedParamsByName) return;
+    const refsByParamId = new Map<string, string[]>();
+    for (const r of this.evaluated.allParameterRefs.values()) {
+      let list = refsByParamId.get(r.refId);
+      if (!list) {
+        list = [];
+        refsByParamId.set(r.refId, list);
+      }
+      list.push(r.id);
+    }
+    const paramsByName = new Map<string, KnxParameterDef[]>();
+    for (const p of this.evaluated.allParameters.values()) {
+      let list = paramsByName.get(p.name);
+      if (!list) {
+        list = [];
+        paramsByName.set(p.name, list);
+      }
+      list.push(p);
+    }
+    this.cachedRefsByParamId = refsByParamId;
+    this.cachedParamsByName = paramsByName;
+  }
+
   private resolveParameterAliases(key: string): {
     canonicalKey: string;
     relatedKeys: string[];
@@ -1283,24 +1374,19 @@ export class DeviceConfigSession {
 
     const directParam = this.evaluated.allParameters.get(key);
     if (directParam) {
-      const related = [directParam.id, directParam.name];
-      for (const r of this.evaluated.allParameterRefs.values()) {
-        if (r.refId === directParam.id) related.push(r.id);
-      }
+      this.ensureParameterAliasIndices();
+      const refIds = this.cachedRefsByParamId!.get(directParam.id);
+      const related = refIds ? [directParam.id, directParam.name, ...refIds] : [directParam.id, directParam.name];
       return { canonicalKey: directParam.id, relatedKeys: related, param: directParam };
     }
 
     // Search by Name
-    const matchedParams: KnxParameterDef[] = [];
-    for (const p of this.evaluated.allParameters.values()) {
-      if (p.name === key) matchedParams.push(p);
-    }
-    if (matchedParams.length === 1) {
+    this.ensureParameterAliasIndices();
+    const matchedParams = this.cachedParamsByName!.get(key);
+    if (matchedParams && matchedParams.length === 1) {
       const p = matchedParams[0];
-      const related = [p.id, p.name];
-      for (const r of this.evaluated.allParameterRefs.values()) {
-        if (r.refId === p.id) related.push(r.id);
-      }
+      const refIds = this.cachedRefsByParamId!.get(p.id);
+      const related = refIds ? [p.id, p.name, ...refIds] : [p.id, p.name];
       return { canonicalKey: p.name, relatedKeys: related, param: p };
     }
 
@@ -1373,14 +1459,21 @@ export class DeviceConfigSession {
     if (/^\d+$/.test(keyStr)) return keyStr;
     const found = this.getComObject(keyStr);
     if (found) return String(found.number);
-    for (const co of this.evaluated.allComObjects.values()) {
-      if (co.name === keyStr || co.id === keyStr) return String(co.number);
-    }
     const cor = this.evaluated.allComObjectRefs.get(keyStr);
     if (cor) {
       const co = this.evaluated.allComObjects.get(cor.refId);
       if (co) return String(co.number);
     }
+    if (!this.cachedAllComObjectsByKey) {
+      const map = new Map<string, number>();
+      for (const co of this.evaluated.allComObjects.values()) {
+        if (!map.has(co.name)) map.set(co.name, co.number);
+        if (!map.has(co.id)) map.set(co.id, co.number);
+      }
+      this.cachedAllComObjectsByKey = map;
+    }
+    const num = this.cachedAllComObjectsByKey.get(keyStr);
+    if (num !== undefined) return String(num);
     return keyStr;
   }
 
@@ -1471,6 +1564,7 @@ export class DeviceConfigSession {
    */
   public setSecurityConfig(patch: Partial<DeviceSecurityConfig>): ConfigMutationResult {
     return this.runMutation(() => {
+      this.cachedSessionGroupKeys = null;
       this.securityConfig = {
         ...this.securityConfig,
         ...patch,
@@ -1570,6 +1664,7 @@ export class DeviceConfigSession {
         }
 
         if (addedAnyGroupKey) {
+          this.cachedSessionGroupKeys = null;
           this.securityConfig = { ...this.securityConfig, groupKeys: nextGroupKeys };
         }
       }

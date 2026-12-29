@@ -98,12 +98,37 @@ import { KNXData } from "./KNXData";
 import {
   DPT_ENUMERATION_IDS,
   DPT_ENUMERATIONS,
+  DPT_ENUMERATIONS_MAP,
   DptEnumeration,
   OWN_METHOD_ENUMERATIONS,
   VALUE_COMMAND,
 } from "./KNXDataEnumerations";
 import { DecodedEnumeration } from "../../@types/types/Enumerations";
-import { DPT_LAYOUT_IDS, DPT_LAYOUTS, DptField, DptLayout, LayoutData, STATUS } from "./KNXDataLayouts";
+import {
+  COMPILED_DPT_LAYOUT_MAP,
+  COMPILED_STATUS_LAYOUT,
+  CompiledBitsetEntry,
+  CompiledDecodeField,
+  CompiledLayout,
+  DPT_LAYOUT_IDS,
+  DPT_LAYOUTS,
+  LayoutData,
+} from "./KNXDataLayouts";
+
+const DAY_NAMES = ["No day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
+
+const WITH_OWN_DECODING = [
+  1, 2, 3007, 3008, 4001, 4002, 5, 5001, 5002, 5003, 5004, 5006, 5010, 6, 6001, 6010, 6020, 7, 7001, 7002, 7003,
+  7004, 7005, 7006, 7007, 7011, 7012, 7013, 7600, 8, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8010, 8011, 8012, 9,
+  10001, 11001, 12, 12001, 12002, 12100, 12101, 12102, 121200, 121201, 13, 13001, 13002, 13010, 13011, 13012, 13013,
+  13014, 13015, 13016, 13100, 131200, 131201, 14, 15, 15000, 16, 16001, 16002, 17001, 20, 20001, 20002, 20003,
+  20004, 20005, 20006, 20007, 20008, 20011, 20012, 20013, 20014, 20017, 20020, 20021, 20022, 24001, 27001, 28001,
+  29, 29010, 29011, 29012, 231001, 232600, 234001, 234002, 238600, 245600, 250600, 251600, 267001,
+] as const;
+
+const STATUS_BITSET_ENTRIES: readonly CompiledBitsetEntry[] = (
+  COMPILED_STATUS_LAYOUT.decodeFields[0] as { kind: "bitset"; entries: readonly CompiledBitsetEntry[] }
+).entries;
 
 /**
  * Represents KNX DPTs (Data Point Types), decodes them according to their specification
@@ -395,22 +420,25 @@ export class KnxDataDecode extends KNXData {
         break;
       case 267001:
         return this.asDpt267001(buffer);
-      default:
-        if (this.isKeyOf(DPT_ENUMERATIONS, dptNum)) return this.decodeEnumeration(dptNum, buffer);
-        if (this.isKeyOf(DPT_LAYOUTS, dptNum)) return this.decodeLayout(dptNum, buffer);
+      default: {
+        const enumValues = DPT_ENUMERATIONS_MAP.get(dptNum);
+        if (enumValues !== undefined) return this.decodeEnumerationFromValues(dptNum, enumValues, buffer);
+        const compiled = COMPILED_DPT_LAYOUT_MAP.get(dptNum);
+        if (compiled !== undefined) return this.decodeCompiledLayout(dptNum, compiled, buffer);
         throw new DPTNotFound();
+      }
     }
   }
+  private static readonly _dptEnum = Object.freeze([
+    ...WITH_OWN_DECODING,
+    ...DPT_ENUMERATION_IDS,
+    ...DPT_LAYOUT_IDS,
+  ] as const);
+  protected static readonly _dptSet: ReadonlySet<number> = new Set(KnxDataDecode._dptEnum);
+  protected static readonly _resolveCache = new Map<string | number, number>();
+
   static get dptEnum() {
-    const withOwnDecoding = [
-      1, 2, 3007, 3008, 4001, 4002, 5, 5001, 5002, 5003, 5004, 5006, 5010, 6, 6001, 6010, 6020, 7, 7001, 7002, 7003,
-      7004, 7005, 7006, 7007, 7011, 7012, 7013, 7600, 8, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8010, 8011, 8012, 9,
-      10001, 11001, 12, 12001, 12002, 12100, 12101, 12102, 121200, 121201, 13, 13001, 13002, 13010, 13011, 13012, 13013,
-      13014, 13015, 13016, 13100, 131200, 131201, 14, 15, 15000, 16, 16001, 16002, 17001, 20, 20001, 20002, 20003,
-      20004, 20005, 20006, 20007, 20008, 20011, 20012, 20013, 20014, 20017, 20020, 20021, 20022, 24001, 27001, 28001,
-      29, 29010, 29011, 29012, 231001, 232600, 234001, 234002, 238600, 245600, 250600, 251600, 267001,
-    ] as const;
-    return [...withOwnDecoding, ...DPT_ENUMERATION_IDS, ...DPT_LAYOUT_IDS] as const;
+    return this._dptEnum;
   }
 
   private static toPercentage(value: number) {
@@ -433,11 +461,13 @@ export class KnxDataDecode extends KNXData {
     dpt: N,
     buffer: Buffer,
   ): DecodedEnumeration<N> {
-    const values: DptEnumeration = DPT_ENUMERATIONS[dpt];
+    return this.decodeEnumerationFromValues(dpt, DPT_ENUMERATIONS[dpt], buffer) as DecodedEnumeration<N>;
+  }
+
+  private static decodeEnumerationFromValues(dpt: number, values: DptEnumeration, buffer: Buffer): string {
     // 23.xxx (N2) y 31.xxx (N3) viajan en los bits bajos del octeto; 20.xxx (N8) lo ocupa entero
-    const main = this.getMainDpt(dpt);
-    const mask = main === 23 ? 0x03 : main === 31 ? 0x07 : 0xff;
-    return (values[buffer.readUInt8(0) & mask] ?? "reserved") as DecodedEnumeration<N>;
+    const mask = dpt >= 23000 && dpt < 24000 ? 0x03 : dpt >= 31000 && dpt < 32000 ? 0x07 : 0xff;
+    return values[buffer.readUInt8(0) & mask] ?? "reserved";
   }
 
   /**
@@ -456,72 +486,165 @@ export class KnxDataDecode extends KNXData {
    * Decodes a DPT made up of several fields (DPT_LAYOUTS) into an object
    */
   private static decodeLayout<Dpt extends keyof typeof DPT_LAYOUTS>(dpt: Dpt, buffer: Buffer) {
-    const layout: DptLayout<any> = DPT_LAYOUTS[dpt];
-    if (buffer.length * 8 < layout.bits) throw new Error(`Not enough data for DPT ${dpt}`);
-    return this.decodeFields(layout, buffer, 0) as DecodedDpt<LayoutData<Dpt>>;
+    const compiled = COMPILED_DPT_LAYOUT_MAP.get(dpt)!;
+    return this.decodeCompiledLayout(dpt, compiled, buffer) as DecodedDpt<LayoutData<Dpt>>;
+  }
+
+  private static decodeCompiledLayout(dpt: number, compiled: CompiledLayout, buffer: Buffer): Record<string, unknown> {
+    if (buffer.length * 8 < compiled.bits) throw new Error(`Not enough data for DPT ${dpt}`);
+    return this.decodeFieldsCompiled(compiled, buffer, 0);
   }
 
   /**
    * @param position First bit of the structure, counting from the most significant bit of the buffer.
    */
-  private static decodeFields(layout: DptLayout<any>, buffer: Buffer, position: number) {
+  private static decodeFieldsCompiled(
+    compiled: CompiledLayout,
+    buffer: Buffer,
+    position: number,
+  ): Record<string, unknown> {
     const data: Record<string, unknown> = {};
-    for (const field of layout.fields) {
-      Object.assign(data, this.decodeField(field, buffer, position));
-      position += field.bits;
+    const fields = compiled.decodeFields;
+    for (let i = 0; i < fields.length; i++) {
+      this.decodeFieldInto(fields[i], buffer, position, data);
     }
     return data;
   }
 
-  private static decodeField(field: DptField, buffer: Buffer, position: number): Record<string, unknown> {
-    /** Bit n del campo, contando desde el menos significativo */
-    const isSet = (n: number) => this.readBits(buffer, position + field.bits - 1 - n, 1) === 1;
-
+  private static decodeFieldInto(
+    field: CompiledDecodeField,
+    buffer: Buffer,
+    basePosition: number,
+    out: Record<string, unknown>,
+  ): void {
     switch (field.kind) {
-      case "reserved":
-        return {};
       case "unit":
-        return { unit: field.unit };
-      case "bitset":
-        return Object.fromEntries(field.names.flatMap((name, n) => (name === null ? [] : [[name, isSet(n)]])));
-      case "channels":
-        return { [field.name]: Array.from({ length: field.bits }, (_, n) => isSet(n)) };
+        out.unit = field.unit;
+        return;
+      case "bitset": {
+        const entries = field.entries;
+        if ((basePosition & 7) === 0) {
+          const baseByte = basePosition >> 3;
+          for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            out[e.name] = (buffer[baseByte + e.relByte] & e.bitMask) !== 0;
+          }
+        } else {
+          for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            const pos = basePosition + e.bitPos;
+            out[e.name] = ((buffer[pos >> 3] >> (7 - (pos & 7))) & 1) === 1;
+          }
+        }
+        return;
+      }
+      case "channels": {
+        const bits = field.bits;
+        const arr = new Array<boolean>(bits);
+        const endBit = basePosition + field.bitOffset + bits - 1;
+        for (let n = 0; n < bits; n++) {
+          const pos = endBit - n;
+          arr[n] = ((buffer[pos >> 3] >> (7 - (pos & 7))) & 1) === 1;
+        }
+        out[field.name] = arr;
+        return;
+      }
       case "number": {
-        let raw = this.readBits(buffer, position, field.bits);
-        if (field.signed && isSet(field.bits - 1)) raw -= 2 ** field.bits;
-        return { [field.name]: (raw / field.per) * field.span + field.offset };
+        let raw = this.readBits(buffer, basePosition + field.bitOffset, field.bits);
+        if (field.signed && raw >= field.halfLimit) raw -= field.fullLimit;
+        out[field.name] = (raw / field.per) * field.span + field.offset;
+        return;
       }
       case "enumeration": {
-        const value = this.readBits(buffer, position, field.bits);
-        return { [field.name]: value, [`${field.name}Name`]: field.values[value] ?? "reserved" };
+        const value = this.readBits(buffer, basePosition + field.bitOffset, field.bits);
+        out[field.name] = value;
+        out[field.nameKey] = field.values[value] ?? "reserved";
+        return;
       }
       case "float": {
-        const octets = buffer.subarray(position / 8);
-        if (field.bits === 32) return { [field.name]: this.asDpt14(octets) };
-        return { [field.name]: octets.readUInt16BE(0) === 0x7fff ? null : this.asDpt9(octets) };
+        const byteOffset = (basePosition >> 3) + field.byteOffset;
+        if (field.bits === 32) {
+          out[field.name] = buffer.readFloatBE(byteOffset);
+        } else {
+          const raw16 = buffer.readUInt16BE(byteOffset);
+          out[field.name] = raw16 === 0x7fff ? null : this.decodeDpt9Raw(raw16);
+        }
+        return;
       }
-      case "text":
-        return { [field.name]: this.readText(buffer.subarray(position / 8, (position + field.bits) / 8), "utf8") };
+      case "text": {
+        const start = (basePosition >> 3) + field.byteOffset;
+        const maxEnd = start + field.byteLength;
+        const nul = buffer.indexOf(0, start);
+        const end = nul !== -1 && nul < maxEnd ? nul : maxEnd;
+        out[field.name] = buffer.toString("utf8", start, end);
+        return;
+      }
       case "statusCommand": {
-        const command = this.readBits(buffer, position, field.bits);
-        return {
-          status: this.decodeFields(STATUS, buffer, position),
-          command,
-          commandName: (VALUE_COMMAND as DptEnumeration)[command] ?? "reserved",
-        };
+        const pos = basePosition + field.bitOffset;
+        const isAligned = (pos & 7) === 0;
+        const command = isAligned ? buffer[pos >> 3] : this.readBits(buffer, pos, 8);
+        const status: Record<string, boolean> = {};
+        if (isAligned) {
+          const byteOffset = pos >> 3;
+          const b = buffer[byteOffset];
+          for (let i = 0; i < STATUS_BITSET_ENTRIES.length; i++) {
+            const e = STATUS_BITSET_ENTRIES[i];
+            status[e.name] = (b & e.bitMask) !== 0;
+          }
+        } else {
+          for (let i = 0; i < STATUS_BITSET_ENTRIES.length; i++) {
+            const e = STATUS_BITSET_ENTRIES[i];
+            const bitPos = pos + e.bitPos;
+            status[e.name] = ((buffer[bitPos >> 3] >> (7 - (bitPos & 7))) & 1) === 1;
+          }
+        }
+        out.status = status;
+        out.command = command;
+        out.commandName = (VALUE_COMMAND as DptEnumeration)[command] ?? "reserved";
+        return;
       }
       case "group": {
-        const { name, layout, count } = field;
-        const item = (index: number) => this.decodeFields(layout, buffer, position + index * layout.bits);
-        return { [name]: count === undefined ? item(0) : Array.from({ length: count }, (_, index) => item(index)) };
+        const pos = basePosition + field.bitOffset;
+        const count = field.count;
+        if (count === undefined) {
+          out[field.name] = this.decodeFieldsCompiled(field.compiled, buffer, pos);
+        } else {
+          const arr = new Array<Record<string, unknown>>(count);
+          const groupBits = field.bits;
+          for (let index = 0; index < count; index++) {
+            arr[index] = this.decodeFieldsCompiled(field.compiled, buffer, pos + index * groupBits);
+          }
+          out[field.name] = arr;
+        }
+        return;
       }
     }
+  }
+
+  private static decodeDpt9Raw(raw: number): number {
+    const s = raw >> 15;
+    const exponent = (raw >> 11) & 0x0f;
+    let mantissa = raw & 0x07ff;
+    if (s) {
+      mantissa -= 2048;
+    }
+    return 0.01 * mantissa * (1 << exponent);
   }
 
   /**
    * Reads an unsigned integer, most significant bit first
    */
-  private static readBits(buffer: Buffer, position: number, bits: number) {
+  private static readBits(buffer: Buffer, position: number, bits: number): number {
+    if (bits === 1) {
+      return (buffer[position >> 3] >> (7 - (position & 7))) & 1;
+    }
+    if ((position & 7) === 0) {
+      const bytePos = position >> 3;
+      if (bits === 8) return buffer[bytePos];
+      if (bits === 16) return buffer.readUInt16BE(bytePos);
+      if (bits === 24) return (buffer[bytePos] << 16) | (buffer[bytePos + 1] << 8) | buffer[bytePos + 2];
+      if (bits === 32) return buffer.readUInt32BE(bytePos);
+    }
     let value = 0;
     for (let i = position; i < position + bits; i++) {
       value = value * 2 + ((buffer[i >> 3] >> (7 - (i & 7))) & 1);
@@ -616,7 +739,7 @@ export class KnxDataDecode extends KNXData {
     if (stepCode === 0) {
       description = "Break";
     } else {
-      const intervals = Math.pow(2, stepCode - 1);
+      const intervals = 1 << (stepCode - 1);
       description = `StepCode ${stepCode} (Intervals: ${intervals})`;
     }
     return {
@@ -650,7 +773,7 @@ export class KnxDataDecode extends KNXData {
     const stepCode = nibble & 0x07; // Los 3 bits menos significativos
     // Determinar la descripción y el número de intervalos
     const description = control === 0 ? "Move Up" : "Move Down";
-    const intervals = stepCode === 0 ? "Break indication" : Math.pow(2, stepCode - 1);
+    const intervals = stepCode === 0 ? "Break indication" : 1 << (stepCode - 1);
     return {
       control: control,
       stepCode: stepCode,
@@ -745,10 +868,11 @@ export class KnxDataDecode extends KNXData {
     };
   }
   static asDpt6020(buffer: Buffer) {
+    const byte = buffer.readUInt8(0);
     // Extraer los primeros 5 bits (estado) de la primera posición
-    const status = buffer.readUInt8(0) >> 3; // Desplazamos 3 bits a la derecha para obtener los primeros 5 bits
+    const status = byte >> 3; // Desplazamos 3 bits a la derecha para obtener los primeros 5 bits
     // Extraer los últimos 3 bits (modo) de la primera posición
-    const mode = buffer.readUInt8(0) & 0b111; // Usamos una máscara para obtener los últimos 3 bits
+    const mode = byte & 0b111; // Usamos una máscara para obtener los últimos 3 bits
     // Asignar el modo (1: Modo 0, 2: Modo 1, 3: Modo 2)
     let modeText = "";
     switch (mode) {
@@ -962,17 +1086,8 @@ export class KnxDataDecode extends KNXData {
       throw new Error("DPT9: Invalid data (0x7FFF encountered)");
     }
 
-    const s = raw >> 15;
-    const exponent = (raw >> 11) & 0x0f;
-    let mantissa = raw & 0x07ff;
-
-    if (s) {
-      mantissa = mantissa - 2048;
-    }
-
     // Calcular el valor real:
-    const value = 0.01 * mantissa * Math.pow(2, exponent);
-    return value;
+    return this.decodeDpt9Raw(raw);
   }
 
   /**
@@ -1004,20 +1119,9 @@ export class KnxDataDecode extends KNXData {
     // Octeto 3: Segundos (6 bits)
     const byte2 = buffer.readUInt8(2);
     const seconds = byte2 & 0x3f; // Máscara 0011 1111
-    // Opcional: conversión del número del día a nombre
-    const days: { [key: number]: string } = {
-      0: "No day",
-      1: "Monday",
-      2: "Tuesday",
-      3: "Wednesday",
-      4: "Thursday",
-      5: "Friday",
-      6: "Saturday",
-      7: "Sunday",
-    };
     return {
       day: day,
-      dayName: days[day] || "Unknown",
+      dayName: DAY_NAMES[day] || "Unknown",
       hour: hour,
       minutes: minutes,
       seconds: seconds,
@@ -1323,11 +1427,13 @@ export class KnxDataDecode extends KNXData {
       throw new Error("Not enough data for DPT 15.000 (Access Data).");
     }
     // Octetos 4 a 2 (MSB primero): dos dígitos BCD por octeto, de D6 a D1
-    const digits = [0, 1, 2].flatMap((i) => [buffer.readUInt8(i) >> 4, buffer.readUInt8(i) & 0x0f]);
+    const b0 = buffer.readUInt8(0);
+    const b1 = buffer.readUInt8(1);
+    const b2 = buffer.readUInt8(2);
     // Octeto 1 (LSB): E, P, D, C en los 4 bits altos e índice en los 4 bajos
     const status = buffer.readUInt8(3);
     return {
-      accessCode: digits.join(""),
+      accessCode: `${b0 >> 4}${b0 & 0x0f}${b1 >> 4}${b1 & 0x0f}${b2 >> 4}${b2 & 0x0f}`,
       error: (status & 0x80) !== 0,
       permission: (status & 0x40) !== 0,
       readDirection: (status & 0x20) !== 0,
@@ -1343,13 +1449,8 @@ export class KnxDataDecode extends KNXData {
     if (buffer.length > 14) {
       throw new Error("Data too large for DPT 16 (String).");
     }
-    let str = "";
-    for (let i = 0; i < buffer.length; i++) {
-      const charCode = buffer.readUInt8(i);
-      if (charCode === 0x00) break; // Ignorar caracteres NULL
-      str += String.fromCharCode(charCode);
-    }
-    return str;
+    const end = buffer.indexOf(0);
+    return buffer.toString("latin1", 0, end === -1 ? buffer.length : end);
   }
   /**
    * Decodes a 14-byte buffer in hexadecimal format (DPT 16.002).
@@ -1359,15 +1460,10 @@ export class KnxDataDecode extends KNXData {
     if (buffer.length > 14) {
       throw new Error("Data too large for DPT 16.002 (14 bytes expected).");
     }
-    let hexString = "";
-    let decimalValue = BigInt(0);
-    for (let i = 0; i < buffer.length; i++) {
-      if (buffer.readUInt8(i) === 0x00) break; // Ignorar caracteres NULL
-      hexString += buffer.readUInt8(i).toString(16).padStart(2, "0").toUpperCase();
-    }
-    if (hexString) {
-      decimalValue = BigInt("0x" + hexString); // Convertir de Hex a Decimal
-    }
+    const nul = buffer.indexOf(0);
+    const end = nul === -1 ? buffer.length : nul;
+    const hexString = end === 0 ? "" : buffer.toString("hex", 0, end).toUpperCase();
+    const decimalValue = hexString ? BigInt("0x" + hexString) : 0n;
     return { hex: hexString, decimal: decimalValue.toString() };
   }
   /**
@@ -1759,26 +1855,21 @@ export class KnxDataDecode extends KNXData {
     // Leer los 4 octetos (32 bits)
     const binaryValue = buffer.readUInt32BE(0);
     // Decodificar los 16 bits de salidas (outputs)
-    const outputs = [];
+    const outputs = new Array<boolean>(16);
     for (let i = 0; i < 16; i++) {
-      outputs.push(((binaryValue >> i) & 1) === 1); // Comprobar si el bit i es 1 (encendido)
+      outputs[i] = ((binaryValue >> i) & 1) === 1; // Comprobar si el bit i es 1 (encendido)
     }
     // Decodificar los 16 bits de máscaras (masks)
-    const masks = [];
-    for (let i = 16; i < 32; i++) {
-      masks.push(((binaryValue >> i) & 1) === 1); // Comprobar si el bit i es 1 (válido)
+    const masks = new Array<boolean>(16);
+    for (let i = 0; i < 16; i++) {
+      masks[i] = ((binaryValue >> (i + 16)) & 1) === 1; // Comprobar si el bit i es 1 (válido)
     }
     return { outputs, masks };
   }
   static asDpt28001(buffer: Buffer): string {
     // El texto acaba en el primer NUL
     const end = buffer.indexOf(0);
-    const text = end === -1 ? buffer : buffer.subarray(0, end);
-    const utf8Bytes = new Uint8Array(text.buffer, text.byteOffset, text.byteLength);
-    // Convertir los bytes a una cadena de texto usando UTF-8
-    const decodedString = new TextDecoder("utf-8").decode(utf8Bytes);
-    // Retornar la cadena decodificada
-    return decodedString;
+    return buffer.toString("utf8", 0, end === -1 ? buffer.length : end);
   }
   /**
    * DPT 29: 8-octet signed value (V64), as a number.
@@ -2165,9 +2256,13 @@ export class KnxDataDecode extends KNXData {
    * Language (see DPT 234.001) and region (see DPT 234.002).
    */
   static asDpt231001(buffer: Buffer) {
+    if (buffer.length < 4) {
+      if (buffer.length < 2) throw new Error("Not enough data for DPT 234.001");
+      throw new Error("Not enough data for DPT 234.002");
+    }
     return {
-      language: this.asDpt234001(buffer),
-      region: this.asDpt234002(buffer.subarray(2)),
+      language: buffer.toString("latin1", 0, 2).toLowerCase(),
+      region: buffer.toString("latin1", 2, 4).toUpperCase(),
     };
   }
   static asDpt232600(buffer: Buffer) {
@@ -2441,9 +2536,11 @@ export class KnxDataDecode extends KNXData {
    * Date and time (see DPT 19.001) followed by a text in UTF-8, ended by a NUL character.
    */
   static asDpt267001(buffer: Buffer) {
+    const dateTime = this.asDpt19001(buffer);
+    const end = buffer.indexOf(0, 8);
     return {
-      dateTime: this.asDpt19001(buffer),
-      text: this.readText(buffer.subarray(8), "utf8"),
+      dateTime,
+      text: buffer.toString("utf8", 8, end === -1 ? buffer.length : end),
     };
   }
   /** DPT 268.1203: DPT_DateTime_Breaker_Status */

@@ -22,9 +22,7 @@ for (let i = 0; i < 256; i++) {
   CRC32_TABLE[i] = c >>> 0;
 }
 
-function crc32Byte(crc: number, byte: number): number {
-  return (CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8)) >>> 0;
-}
+const AES_COUNTER_SCRATCH = Buffer.alloc(65536, 0);
 
 export interface ZipEntryEncryptionOptions {
   /** Encryption algorithm: `"aes-256"` (WinZip AE-2, ETS6) or `"zipcrypto"` (PKWARE legacy, ETS5). */
@@ -92,31 +90,33 @@ function encryptZipCryptoPayload(plainCompressed: Buffer, crc32: number, passwor
   let k1 = 0x23456789;
   let k2 = 0x34567890;
 
-  const updateKeys = (byte: number) => {
-    k0 = crc32Byte(k0, byte);
+  for (let i = 0; i < pwdBytes.length; i++) {
+    k0 = (CRC32_TABLE[(k0 ^ pwdBytes[i]) & 0xff] ^ (k0 >>> 8)) >>> 0;
     k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
-    k2 = crc32Byte(k2, (k1 >>> 24) & 0xff);
-  };
-  const keystreamByte = (): number => {
-    const temp = (k2 | 2) & 0xffff;
-    return ((temp * (temp ^ 1)) >>> 8) & 0xff;
-  };
+    k2 = (CRC32_TABLE[(k2 ^ ((k1 >>> 24) & 0xff)) & 0xff] ^ (k2 >>> 8)) >>> 0;
+  }
 
-  for (let i = 0; i < pwdBytes.length; i++) updateKeys(pwdBytes[i]);
+  const out = Buffer.alloc(12 + plainCompressed.length);
+  crypto.randomFillSync(out, 0, 11);
+  out[11] = (crc32 >>> 24) & 0xff;
 
-  const header = crypto.randomBytes(12);
-  header[11] = (crc32 >>> 24) & 0xff;
-
-  const out = Buffer.allocUnsafe(12 + plainCompressed.length);
   for (let i = 0; i < 12; i++) {
-    const p = header[i];
-    out[i] = p ^ keystreamByte();
-    updateKeys(p);
+    const p = out[i];
+    const temp = (k2 | 2) & 0xffff;
+    const ks = ((temp * (temp ^ 1)) >>> 8) & 0xff;
+    out[i] = p ^ ks;
+    k0 = (CRC32_TABLE[(k0 ^ p) & 0xff] ^ (k0 >>> 8)) >>> 0;
+    k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+    k2 = (CRC32_TABLE[(k2 ^ ((k1 >>> 24) & 0xff)) & 0xff] ^ (k2 >>> 8)) >>> 0;
   }
   for (let i = 0; i < plainCompressed.length; i++) {
     const p = plainCompressed[i];
-    out[12 + i] = p ^ keystreamByte();
-    updateKeys(p);
+    const temp = (k2 | 2) & 0xffff;
+    const ks = ((temp * (temp ^ 1)) >>> 8) & 0xff;
+    out[12 + i] = p ^ ks;
+    k0 = (CRC32_TABLE[(k0 ^ p) & 0xff] ^ (k0 >>> 8)) >>> 0;
+    k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+    k2 = (CRC32_TABLE[(k2 ^ ((k1 >>> 24) & 0xff)) & 0xff] ^ (k2 >>> 8)) >>> 0;
   }
   return out;
 }
@@ -127,31 +127,48 @@ function encryptWinZipAes256Payload(
   password: string | Buffer,
 ): { payload: Buffer; extraField: Buffer } {
   const pwdBuf = Buffer.isBuffer(password) ? password : Buffer.from(password, "utf8");
-  const salt = crypto.randomBytes(16);
+  const len = plainCompressed.length;
+  const payload = Buffer.alloc(16 + 2 + len + 10);
+  crypto.randomFillSync(payload, 0, 16);
+  const salt = payload.subarray(0, 16);
   const derived = crypto.pbkdf2Sync(pwdBuf, salt, 1000, 66, "sha1");
   const encKey = derived.subarray(0, 32);
   const hmacKey = derived.subarray(32, 64);
-  const pwdVerify = derived.subarray(64, 66);
+  payload[16] = derived[64];
+  payload[17] = derived[65];
 
-  const cipherText = Buffer.allocUnsafe(plainCompressed.length);
+  const cipherText = payload.subarray(18, 18 + len);
   const ecb = crypto.createCipheriv("aes-256-ecb", encKey, null);
   ecb.setAutoPadding(false);
-  const counterBlock = Buffer.alloc(16, 0);
-  let blockCounter = 1n;
 
-  for (let off = 0; off < plainCompressed.length; off += 16) {
-    counterBlock.writeBigUInt64LE(blockCounter & 0xffffffffffffffffn, 0);
-    counterBlock.writeBigUInt64LE((blockCounter >> 64n) & 0xffffffffffffffffn, 8);
-    blockCounter += 1n;
-    const keystream = ecb.update(counterBlock);
-    const chunkLen = Math.min(16, plainCompressed.length - off);
-    for (let j = 0; j < chunkLen; j++) {
+  let lo = 1;
+  let hi = 0;
+  let off = 0;
+  while (off < len) {
+    const remaining = len - off;
+    const chunkBytes = remaining >= 65536 ? 65536 : (remaining + 15) & ~15;
+    for (let b = 0; b < chunkBytes; b += 16) {
+      AES_COUNTER_SCRATCH.writeUInt32LE(lo, b);
+      AES_COUNTER_SCRATCH.writeUInt32LE(hi, b + 4);
+      lo = (lo + 1) >>> 0;
+      if (lo === 0) hi = (hi + 1) >>> 0;
+    }
+    const keystream = ecb.update(
+      chunkBytes === 65536 ? AES_COUNTER_SCRATCH : AES_COUNTER_SCRATCH.subarray(0, chunkBytes),
+    );
+    const copyLen = remaining < chunkBytes ? remaining : chunkBytes;
+    const wordEnd = copyLen & ~3;
+    for (let j = 0; j < wordEnd; j += 4) {
+      cipherText.writeUInt32LE((plainCompressed.readUInt32LE(off + j) ^ keystream.readUInt32LE(j)) >>> 0, off + j);
+    }
+    for (let j = wordEnd; j < copyLen; j++) {
       cipherText[off + j] = plainCompressed[off + j] ^ keystream[j];
     }
+    off += copyLen;
   }
 
-  const authCode = crypto.createHmac("sha1", hmacKey).update(cipherText).digest().subarray(0, 10);
-  const payload = Buffer.concat([salt, pwdVerify, cipherText, authCode]);
+  const authDigest = crypto.createHmac("sha1", hmacKey).update(cipherText).digest();
+  authDigest.copy(payload, 18 + len, 0, 10);
 
   // WinZip AES Extra Field (0x9901, 7 data bytes: version=2 AE-2, "AE", strength=3 AES-256, actualMethod)
   const extraField = Buffer.alloc(11);
@@ -243,9 +260,16 @@ export class ZipWriter {
    * Adds or replaces a UTF-8 text entry (optionally prepending UTF-8 BOM `0xEF 0xBB 0xBF`, matching ETS XML files).
    */
   public addText(fileName: string, text: string, options: ZipWriteEntryOptions & { bom?: boolean } = {}): this {
-    const raw = Buffer.from(text, "utf8");
-    const content = options.bom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), raw]) : raw;
-    return this.addBuffer(fileName, content, options);
+    if (options.bom) {
+      const byteLen = Buffer.byteLength(text, "utf8");
+      const content = Buffer.alloc(3 + byteLen);
+      content[0] = 0xef;
+      content[1] = 0xbb;
+      content[2] = 0xbf;
+      content.write(text, 3, "utf8");
+      return this.addBuffer(fileName, content, options);
+    }
+    return this.addBuffer(fileName, Buffer.from(text, "utf8"), options);
   }
 
   /**
@@ -344,136 +368,181 @@ export class ZipWriter {
    * Serializes the archive into a complete ZIP (or ZIP64 if needed) `Buffer`.
    */
   public toBuffer(): Buffer {
-    const localChunks: Buffer[] = [];
-    const centralChunks: Buffer[] = [];
+    interface EntryLayout {
+      entry: PendingZipEntry;
+      nameLen: number;
+      localHeaderOffset: number;
+      needsLfhZip64: boolean;
+      lfhExtraLen: number;
+      cdZip64Count: number;
+      cdExtraLen: number;
+      versionNeeded: number;
+    }
+
+    const layouts: EntryLayout[] = [];
     let offset = 0;
+    let cdSize = 0;
 
     for (const entry of this.entries.values()) {
-      const nameBuf = Buffer.from(entry.fileName, "utf8");
+      const nameLen = Buffer.byteLength(entry.fileName, "utf8");
       const compSize = entry.compressedData.length;
       const uncompSize = entry.uncompressedSize;
       const localHeaderOffset = offset;
 
       const needsLfhZip64 = compSize >= 0xffffffff || uncompSize >= 0xffffffff;
-      const lfhZip64Extra = needsLfhZip64 ? Buffer.alloc(20) : Buffer.alloc(0);
-      if (needsLfhZip64) {
-        lfhZip64Extra.writeUInt16LE(0x0001, 0);
-        lfhZip64Extra.writeUInt16LE(16, 2);
-        lfhZip64Extra.writeBigUInt64LE(BigInt(uncompSize), 4);
-        lfhZip64Extra.writeBigUInt64LE(BigInt(compSize), 12);
-      }
-      const lfhExtra =
-        lfhZip64Extra.length > 0 && entry.extraField.length > 0
-          ? Buffer.concat([lfhZip64Extra, entry.extraField])
-          : lfhZip64Extra.length > 0
-            ? lfhZip64Extra
-            : entry.extraField;
-
+      const lfhExtraLen = (needsLfhZip64 ? 20 : 0) + entry.extraField.length;
       const versionNeeded = Math.max(entry.minVersion, needsLfhZip64 || localHeaderOffset >= 0xffffffff ? 45 : 20);
+      offset += 30 + nameLen + lfhExtraLen + compSize;
 
-      // Local File Header (30 + nameLen + extraLen)
-      const lfh = Buffer.alloc(30 + nameBuf.length + lfhExtra.length);
-      lfh.writeUInt32LE(SIG_LOCAL_FILE_HEADER, 0);
-      lfh.writeUInt16LE(versionNeeded, 4);
-      lfh.writeUInt16LE(entry.flags, 6);
-      lfh.writeUInt16LE(entry.compressionMethod, 8);
-      lfh.writeUInt16LE(entry.modTime, 10);
-      lfh.writeUInt16LE(entry.modDate, 12);
-      lfh.writeUInt32LE(entry.crc32 >>> 0, 14);
-      lfh.writeUInt32LE(needsLfhZip64 ? 0xffffffff : compSize, 18);
-      lfh.writeUInt32LE(needsLfhZip64 ? 0xffffffff : uncompSize, 22);
-      lfh.writeUInt16LE(nameBuf.length, 26);
-      lfh.writeUInt16LE(lfhExtra.length, 28);
-      nameBuf.copy(lfh, 30);
-      if (lfhExtra.length > 0) lfhExtra.copy(lfh, 30 + nameBuf.length);
+      const cdZip64Count =
+        (uncompSize >= 0xffffffff ? 1 : 0) +
+        (compSize >= 0xffffffff ? 1 : 0) +
+        (localHeaderOffset >= 0xffffffff ? 1 : 0);
+      const cdExtraLen = (cdZip64Count > 0 ? 4 + cdZip64Count * 8 : 0) + entry.extraField.length;
+      cdSize += 46 + nameLen + cdExtraLen;
 
-      localChunks.push(lfh, entry.compressedData);
-      offset += lfh.length + entry.compressedData.length;
-
-      // Central Directory File Header
-      const cdZip64Fields: bigint[] = [];
-      if (uncompSize >= 0xffffffff) cdZip64Fields.push(BigInt(uncompSize));
-      if (compSize >= 0xffffffff) cdZip64Fields.push(BigInt(compSize));
-      if (localHeaderOffset >= 0xffffffff) cdZip64Fields.push(BigInt(localHeaderOffset));
-
-      const cdZip64Extra = cdZip64Fields.length > 0 ? Buffer.alloc(4 + cdZip64Fields.length * 8) : Buffer.alloc(0);
-      if (cdZip64Fields.length > 0) {
-        cdZip64Extra.writeUInt16LE(0x0001, 0);
-        cdZip64Extra.writeUInt16LE(cdZip64Fields.length * 8, 2);
-        cdZip64Fields.forEach((v, idx) => cdZip64Extra.writeBigUInt64LE(v, 4 + idx * 8));
-      }
-      const cdExtra =
-        cdZip64Extra.length > 0 && entry.extraField.length > 0
-          ? Buffer.concat([cdZip64Extra, entry.extraField])
-          : cdZip64Extra.length > 0
-            ? cdZip64Extra
-            : entry.extraField;
-
-      const cdfh = Buffer.alloc(46 + nameBuf.length + cdExtra.length);
-      cdfh.writeUInt32LE(SIG_CENTRAL_DIR_HEADER, 0);
-      cdfh.writeUInt16LE(versionNeeded, 4); // Version made by
-      cdfh.writeUInt16LE(versionNeeded, 6); // Version needed
-      cdfh.writeUInt16LE(entry.flags, 8);
-      cdfh.writeUInt16LE(entry.compressionMethod, 10);
-      cdfh.writeUInt16LE(entry.modTime, 12);
-      cdfh.writeUInt16LE(entry.modDate, 14);
-      cdfh.writeUInt32LE(entry.crc32 >>> 0, 16);
-      cdfh.writeUInt32LE(compSize >= 0xffffffff ? 0xffffffff : compSize, 20);
-      cdfh.writeUInt32LE(uncompSize >= 0xffffffff ? 0xffffffff : uncompSize, 24);
-      cdfh.writeUInt16LE(nameBuf.length, 28);
-      cdfh.writeUInt16LE(cdExtra.length, 30);
-      cdfh.writeUInt16LE(0, 32); // File comment length
-      cdfh.writeUInt16LE(0, 34); // Disk number start
-      cdfh.writeUInt16LE(0, 36); // Internal file attributes
-      cdfh.writeUInt32LE(entry.isDirectory ? 0x10 : 0, 38); // External file attributes
-      cdfh.writeUInt32LE(localHeaderOffset >= 0xffffffff ? 0xffffffff : localHeaderOffset, 42);
-      nameBuf.copy(cdfh, 46);
-      if (cdExtra.length > 0) cdExtra.copy(cdfh, 46 + nameBuf.length);
-
-      centralChunks.push(cdfh);
+      layouts.push({
+        entry,
+        nameLen,
+        localHeaderOffset,
+        needsLfhZip64,
+        lfhExtraLen,
+        cdZip64Count,
+        cdExtraLen,
+        versionNeeded,
+      });
     }
 
     const cdOffset = offset;
-    const cdSize = centralChunks.reduce((sum, b) => sum + b.length, 0);
-    const entryCount = this.entries.size;
-    const tailChunks: Buffer[] = [];
-
+    const entryCount = layouts.length;
     const needsZip64Eocd = entryCount >= 0xffff || cdSize >= 0xffffffff || cdOffset >= 0xffffffff;
-    if (needsZip64Eocd) {
-      const zip64EocdOffset = cdOffset + cdSize;
-      const zip64Eocd = Buffer.alloc(56);
-      zip64Eocd.writeUInt32LE(SIG_ZIP64_EOCD, 0);
-      zip64Eocd.writeBigUInt64LE(44n, 4); // Size of remaining record
-      zip64Eocd.writeUInt16LE(45, 12); // Version made by
-      zip64Eocd.writeUInt16LE(45, 14); // Version needed
-      zip64Eocd.writeUInt32LE(0, 16); // Disk number
-      zip64Eocd.writeUInt32LE(0, 20); // Disk with CD
-      zip64Eocd.writeBigUInt64LE(BigInt(entryCount), 24);
-      zip64Eocd.writeBigUInt64LE(BigInt(entryCount), 32);
-      zip64Eocd.writeBigUInt64LE(BigInt(cdSize), 40);
-      zip64Eocd.writeBigUInt64LE(BigInt(cdOffset), 48);
+    const totalSize = cdOffset + cdSize + (needsZip64Eocd ? 76 : 0) + 22;
 
-      const locator = Buffer.alloc(20);
-      locator.writeUInt32LE(SIG_ZIP64_EOCD_LOCATOR, 0);
-      locator.writeUInt32LE(0, 4); // Disk with ZIP64 EOCD
-      locator.writeBigUInt64LE(BigInt(zip64EocdOffset), 8);
-      locator.writeUInt32LE(1, 16); // Total disks
+    const out = Buffer.alloc(totalSize);
+    let lfhPos = 0;
+    let cdPos = cdOffset;
 
-      tailChunks.push(zip64Eocd, locator);
+    for (let i = 0; i < entryCount; i++) {
+      const {
+        entry,
+        nameLen,
+        localHeaderOffset,
+        needsLfhZip64,
+        lfhExtraLen,
+        cdZip64Count,
+        cdExtraLen,
+        versionNeeded,
+      } = layouts[i];
+      const compSize = entry.compressedData.length;
+      const uncompSize = entry.uncompressedSize;
+
+      // Local File Header (30 + nameLen + lfhExtraLen)
+      out.writeUInt32LE(SIG_LOCAL_FILE_HEADER, lfhPos);
+      out.writeUInt16LE(versionNeeded, lfhPos + 4);
+      out.writeUInt16LE(entry.flags, lfhPos + 6);
+      out.writeUInt16LE(entry.compressionMethod, lfhPos + 8);
+      out.writeUInt16LE(entry.modTime, lfhPos + 10);
+      out.writeUInt16LE(entry.modDate, lfhPos + 12);
+      out.writeUInt32LE(entry.crc32 >>> 0, lfhPos + 14);
+      out.writeUInt32LE(needsLfhZip64 ? 0xffffffff : compSize, lfhPos + 18);
+      out.writeUInt32LE(needsLfhZip64 ? 0xffffffff : uncompSize, lfhPos + 22);
+      out.writeUInt16LE(nameLen, lfhPos + 26);
+      out.writeUInt16LE(lfhExtraLen, lfhPos + 28);
+      out.write(entry.fileName, lfhPos + 30, nameLen, "utf8");
+
+      let lfhExPos = lfhPos + 30 + nameLen;
+      if (needsLfhZip64) {
+        out.writeUInt16LE(0x0001, lfhExPos);
+        out.writeUInt16LE(16, lfhExPos + 2);
+        out.writeBigUInt64LE(BigInt(uncompSize), lfhExPos + 4);
+        out.writeBigUInt64LE(BigInt(compSize), lfhExPos + 12);
+        lfhExPos += 20;
+      }
+      if (entry.extraField.length > 0) {
+        entry.extraField.copy(out, lfhExPos);
+      }
+      lfhPos += 30 + nameLen + lfhExtraLen;
+      if (compSize > 0) {
+        entry.compressedData.copy(out, lfhPos);
+        lfhPos += compSize;
+      }
+
+      // Central Directory File Header (46 + nameLen + cdExtraLen)
+      out.writeUInt32LE(SIG_CENTRAL_DIR_HEADER, cdPos);
+      out.writeUInt16LE(versionNeeded, cdPos + 4);
+      out.writeUInt16LE(versionNeeded, cdPos + 6);
+      out.writeUInt16LE(entry.flags, cdPos + 8);
+      out.writeUInt16LE(entry.compressionMethod, cdPos + 10);
+      out.writeUInt16LE(entry.modTime, cdPos + 12);
+      out.writeUInt16LE(entry.modDate, cdPos + 14);
+      out.writeUInt32LE(entry.crc32 >>> 0, cdPos + 16);
+      out.writeUInt32LE(compSize >= 0xffffffff ? 0xffffffff : compSize, cdPos + 20);
+      out.writeUInt32LE(uncompSize >= 0xffffffff ? 0xffffffff : uncompSize, cdPos + 24);
+      out.writeUInt16LE(nameLen, cdPos + 28);
+      out.writeUInt16LE(cdExtraLen, cdPos + 30);
+      out.writeUInt16LE(0, cdPos + 32); // File comment length
+      out.writeUInt16LE(0, cdPos + 34); // Disk number start
+      out.writeUInt16LE(0, cdPos + 36); // Internal file attributes
+      out.writeUInt32LE(entry.isDirectory ? 0x10 : 0, cdPos + 38); // External file attributes
+      out.writeUInt32LE(localHeaderOffset >= 0xffffffff ? 0xffffffff : localHeaderOffset, cdPos + 42);
+      out.write(entry.fileName, cdPos + 46, nameLen, "utf8");
+
+      let cdExPos = cdPos + 46 + nameLen;
+      if (cdZip64Count > 0) {
+        out.writeUInt16LE(0x0001, cdExPos);
+        out.writeUInt16LE(cdZip64Count * 8, cdExPos + 2);
+        let fieldPos = cdExPos + 4;
+        if (uncompSize >= 0xffffffff) {
+          out.writeBigUInt64LE(BigInt(uncompSize), fieldPos);
+          fieldPos += 8;
+        }
+        if (compSize >= 0xffffffff) {
+          out.writeBigUInt64LE(BigInt(compSize), fieldPos);
+          fieldPos += 8;
+        }
+        if (localHeaderOffset >= 0xffffffff) {
+          out.writeBigUInt64LE(BigInt(localHeaderOffset), fieldPos);
+        }
+        cdExPos += 4 + cdZip64Count * 8;
+      }
+      if (entry.extraField.length > 0) {
+        entry.extraField.copy(out, cdExPos);
+      }
+      cdPos += 46 + nameLen + cdExtraLen;
     }
 
-    const eocd = Buffer.alloc(22);
-    eocd.writeUInt32LE(SIG_EOCD, 0);
-    eocd.writeUInt16LE(0, 4);
-    eocd.writeUInt16LE(0, 6);
-    eocd.writeUInt16LE(entryCount >= 0xffff ? 0xffff : entryCount, 8);
-    eocd.writeUInt16LE(entryCount >= 0xffff ? 0xffff : entryCount, 10);
-    eocd.writeUInt32LE(cdSize >= 0xffffffff ? 0xffffffff : cdSize, 12);
-    eocd.writeUInt32LE(cdOffset >= 0xffffffff ? 0xffffffff : cdOffset, 16);
-    eocd.writeUInt16LE(0, 20);
-    tailChunks.push(eocd);
+    let tailPos = cdOffset + cdSize;
+    if (needsZip64Eocd) {
+      const zip64EocdOffset = tailPos;
+      out.writeUInt32LE(SIG_ZIP64_EOCD, tailPos);
+      out.writeBigUInt64LE(44n, tailPos + 4);
+      out.writeUInt16LE(45, tailPos + 12);
+      out.writeUInt16LE(45, tailPos + 14);
+      out.writeUInt32LE(0, tailPos + 16);
+      out.writeUInt32LE(0, tailPos + 20);
+      out.writeBigUInt64LE(BigInt(entryCount), tailPos + 24);
+      out.writeBigUInt64LE(BigInt(entryCount), tailPos + 32);
+      out.writeBigUInt64LE(BigInt(cdSize), tailPos + 40);
+      out.writeBigUInt64LE(BigInt(cdOffset), tailPos + 48);
+      tailPos += 56;
 
-    return Buffer.concat([...localChunks, ...centralChunks, ...tailChunks]);
+      out.writeUInt32LE(SIG_ZIP64_EOCD_LOCATOR, tailPos);
+      out.writeUInt32LE(0, tailPos + 4);
+      out.writeBigUInt64LE(BigInt(zip64EocdOffset), tailPos + 8);
+      out.writeUInt32LE(1, tailPos + 16);
+      tailPos += 20;
+    }
+
+    out.writeUInt32LE(SIG_EOCD, tailPos);
+    out.writeUInt16LE(0, tailPos + 4);
+    out.writeUInt16LE(0, tailPos + 6);
+    out.writeUInt16LE(entryCount >= 0xffff ? 0xffff : entryCount, tailPos + 8);
+    out.writeUInt16LE(entryCount >= 0xffff ? 0xffff : entryCount, tailPos + 10);
+    out.writeUInt32LE(cdSize >= 0xffffffff ? 0xffffffff : cdSize, tailPos + 12);
+    out.writeUInt32LE(cdOffset >= 0xffffffff ? 0xffffffff : cdOffset, tailPos + 16);
+    out.writeUInt16LE(0, tailPos + 20);
+
+    return out;
   }
 
   /**

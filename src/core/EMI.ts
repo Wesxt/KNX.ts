@@ -22,6 +22,11 @@ export type NPCI = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
  * @author Arnold Beleño Zuletta
  */
 export class EMI {
+  private static readonly _fromBufferTable: Array<((buffer: Buffer) => EMIInstance) | undefined> = new Array(256).fill(
+    undefined,
+  );
+  private static readonly _serviceNameByCode: Array<string | undefined> = new Array(256).fill(undefined);
+
   constructor() {
     throw new Error("This class is static");
   }
@@ -36,43 +41,15 @@ export class EMI {
       throw new Error("Buffer is empty");
     }
 
-    const messageCode = buffer.readUInt8(0);
-
-    // Buscar el nombre del servicio en MESSAGE_CODE_FIELD
-    let serviceName: { [K in KeysOfEMI]: keyof (typeof EMI)[K] }[KeysOfEMI] | string | undefined;
-
-    // Priorizamos EMI2/IMI2, luego CEMI
-    for (const [key, val] of Object.entries(MESSAGE_CODE_FIELD)) {
-      const codes = val as Record<string, { value: number }>;
-      if (codes["EMI2/IMI2"] && codes["EMI2/IMI2"].value === messageCode) {
-        serviceName = key;
-        break;
-      }
-      if (codes["CEMI"] && codes["CEMI"].value === messageCode) {
-        serviceName = key;
-        break;
-      }
+    const messageCode = buffer[0];
+    const parser = EMI._fromBufferTable[messageCode];
+    if (parser !== undefined) {
+      return parser(buffer);
     }
 
+    const serviceName = EMI._serviceNameByCode[messageCode];
     if (!serviceName) {
       throw new Error(`Unknown message code: 0x${messageCode.toString(16).toUpperCase()}`);
-    }
-
-    // Buscar la clase en los grupos estáticos
-    const groups = [
-      EMI.LayerAccess,
-      EMI.BusmonitorEMI,
-      EMI.DataLinkLayerEMI,
-      EMI.NetworkLayerEMI,
-      EMI.TransportLayerEMI,
-      EMI.ApplicationLayerEMI,
-    ];
-
-    for (const group of groups) {
-      const ServiceClass = (group as any)[serviceName];
-      if (ServiceClass && typeof ServiceClass.fromBuffer === "function") {
-        return ServiceClass.fromBuffer(buffer);
-      }
     }
 
     throw new Error(
@@ -301,12 +278,12 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(5 + this.LPDU.length + 1); // bit 5 + lpdu + Checksum
-        buffer.writeUInt8(this.messageCode, 0);
-        buffer.writeUInt8(this.status.value, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.status.value;
         buffer.writeInt16BE(this.timeStamp, 2);
-        this.controlField1.buffer.copy(buffer, 4); // Assuming controlField1 is a Buffer
+        buffer[4] = this.controlField1.value;
         this.LPDU.copy(buffer, 5);
-        buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
+        buffer[buffer.length - 1] = checksum(buffer.subarray(0, buffer.length - 1)); // Calculate FCS
         return buffer;
       }
 
@@ -463,12 +440,14 @@ export class EMI {
       npdu: NPDU; // Network Protocol Data Unit (NPDU)
 
       toBuffer(): Buffer {
-        const npduBuffer = this.npdu.toBuffer();
-        const buffer = Buffer.alloc(6 + npduBuffer.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
-        npduBuffer.copy(buffer, 6);
+        const npduLen = 1 + this.npdu.TPDU.length;
+        const buffer = Buffer.alloc(6 + npduLen);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer[2] = 0;
+        buffer[3] = 0;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
+        this.npdu.writeTo(buffer, 6);
         return buffer;
       }
 
@@ -485,23 +464,17 @@ export class EMI {
 
       static fromBuffer(buffer: Buffer): LDataReq {
         const messageCode = MESSAGE_CODE_FIELD["L_Data.req"]["EMI2/IMI2"].value;
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(`Invalid message code for L_Data.req. Expected ${messageCode}, got ${buffer.readUInt8(0)}`);
         }
         if (buffer.length < 7) {
           throw new Error("Buffer too short for L_Data.req");
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField1 = new ControlField(controlFieldByte);
-
-        const destinationAddressBuf = buffer.subarray(4, 6);
-        const octet6 = buffer.readUInt8(6);
-        const addressType = (octet6 >> 7) & 0x01;
-        // const length = octet6 & 0x0f;
-
+        const controlField1 = new ControlField(buffer[1]);
+        const addressType = (buffer[6] >> 7) & 0x01;
         const destinationAddress = KNXHelper.GetAddress(
-          destinationAddressBuf,
+          buffer.readUInt16BE(4),
           addressType === AddressType.GROUP ? "/" : ".",
         );
 
@@ -532,9 +505,9 @@ export class EMI {
       toBuffer(): Buffer {
         const npduBuf = this.npdu.toBuffer();
         const buffer = Buffer.alloc(7 + this.npdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1); // Assuming controlField1 is a Buffer
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         npduBuf.copy(buffer, 6);
         return buffer;
       }
@@ -553,23 +526,20 @@ export class EMI {
 
       static fromBuffer(buffer: Buffer): LDataCon {
         const messageCode = MESSAGE_CODE_FIELD["L_Data.con"]["EMI2/IMI2"].value;
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(`Invalid message code for L_Data.con. Expected ${messageCode}, got ${buffer.readUInt8(0)}`);
         }
         if (buffer.length < 7) {
           throw new Error("Buffer too short for L_Data.con");
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField1 = new ControlField(controlFieldByte);
-
-        const octet6 = buffer.readUInt8(6);
+        const controlField1 = new ControlField(buffer[1]);
+        const octet6 = buffer[6];
         const addressType = (octet6 >> 7) & 0x01;
         const length = octet6 & 0x0f;
 
-        const destinationAddressBuf = buffer.subarray(4, 6);
         const destinationAddress = KNXHelper.GetAddress(
-          destinationAddressBuf,
+          buffer.readUInt16BE(4),
           addressType === AddressType.GROUP ? "/" : ".",
         );
 
@@ -602,10 +572,10 @@ export class EMI {
       toBuffer(): Buffer {
         const npduBuf = this.npdu.toBuffer();
         const buffer = Buffer.alloc(7 + this.npdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1); // Assuming controlField1 is a Buffer
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         npduBuf.copy(buffer, 6);
         return buffer;
       }
@@ -625,26 +595,22 @@ export class EMI {
 
       static fromBuffer(buffer: Buffer): LDataInd {
         const messageCode = MESSAGE_CODE_FIELD["L_Data.ind"]["EMI2/IMI2"].value;
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(`Invalid message code for L_Data.ind. Expected ${messageCode}, got ${buffer.readUInt8(0)}`);
         }
         if (buffer.length < 7) {
           throw new Error("Buffer too short for L_Data.ind");
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField1 = new ControlField(controlFieldByte);
+        const controlField1 = new ControlField(buffer[1]);
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(2), ".");
 
-        const sourceAddressBuf = buffer.subarray(2, 4);
-        const sourceAddress = KNXHelper.GetAddress(sourceAddressBuf, ".");
-
-        const octet6 = buffer.readUInt8(6);
+        const octet6 = buffer[6];
         const addressType = (octet6 >> 7) & 0x01;
         const length = octet6 & 0x0f;
 
-        const destinationAddressBuf = buffer.subarray(4, 6);
         const destinationAddress = KNXHelper.GetAddress(
-          destinationAddressBuf,
+          buffer.readUInt16BE(4),
           addressType === AddressType.GROUP ? "/" : ".",
         );
 
@@ -752,14 +718,12 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(7);
-        let octet7 = 0;
-        octet7 = octet7 | (this._nrOfSlots & 0x0f);
-        buffer.writeUInt8(MESSAGE_CODE_FIELD["L_Poll_Data.con"]["EMI2/IMI2"].value, 0);
-        this.control.buffer.copy(buffer, 1);
-        buffer.writeUInt8(0, 2);
-        buffer.writeUInt8(0, 3);
+        buffer[0] = MESSAGE_CODE_FIELD["L_Poll_Data.con"]["EMI2/IMI2"].value;
+        buffer[1] = this.control.value;
+        buffer[2] = 0;
+        buffer[3] = 0;
         buffer.writeUInt16BE(this._pollingGroup, 4);
-        buffer.writeUInt8(octet7, 6);
+        buffer[6] = this._nrOfSlots & 0x0f;
         return buffer;
       }
 
@@ -810,9 +774,9 @@ export class EMI {
       toBuffer(): Buffer {
         const npduBuf = this.npdu.toBuffer();
         const buffer = Buffer.alloc(7 + this.npdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1); // Assuming controlField1 is a Buffer
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         npduBuf.copy(buffer, 6);
         return buffer;
       }
@@ -831,22 +795,19 @@ export class EMI {
 
       static fromBuffer(buffer: Buffer): LSystemBroadcastReq {
         const messageCode = MESSAGE_CODE_FIELD["L_SystemBroadcast.req"]["EMI2/IMI2"].value;
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(
             `Invalid message code for L_SystemBroadcast.req. Expected ${messageCode}, got ${buffer.readUInt8(0)}`,
           );
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField1 = new ControlField(controlFieldByte);
-
-        const octet6 = buffer.readUInt8(6);
+        const controlField1 = new ControlField(buffer[1]);
+        const octet6 = buffer[6];
         const addressType = (octet6 >> 7) & 0x01;
         const length = octet6 & 0x0f;
 
-        const destinationAddressBuf = buffer.subarray(4, 6);
         const destinationAddress = KNXHelper.GetAddress(
-          destinationAddressBuf,
+          buffer.readUInt16BE(4),
           addressType === AddressType.GROUP ? "/" : ".",
         );
 
@@ -877,9 +838,9 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(7 + this.npdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1); // Assuming controlField1 is a Buffer
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         this.npdu.toBuffer().copy(buffer, 6);
         return buffer;
       }
@@ -898,22 +859,19 @@ export class EMI {
 
       static fromBuffer(buffer: Buffer): LSystemBroadcastCon {
         const messageCode = MESSAGE_CODE_FIELD["L_SystemBroadcast.con"]["EMI2/IMI2"].value;
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(
             `Invalid message code for L_SystemBroadcast.con. Expected ${messageCode}, got ${buffer.readUInt8(0)}`,
           );
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField1 = new ControlField(controlFieldByte);
-
-        const octet6 = buffer.readUInt8(6);
+        const controlField1 = new ControlField(buffer[1]);
+        const octet6 = buffer[6];
         const addressType = (octet6 >> 7) & 0x01;
         const length = octet6 & 0x0f;
 
-        const destinationAddressBuf = buffer.subarray(4, 6);
         const destinationAddress = KNXHelper.GetAddress(
-          destinationAddressBuf,
+          buffer.readUInt16BE(4),
           addressType === AddressType.GROUP ? "/" : ".",
         );
 
@@ -950,11 +908,10 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(7 + this.npdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1); // Assuming controlField1 is a Buffer
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
-
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         this.npdu.toBuffer().copy(buffer, 6);
         return buffer;
       }
@@ -972,23 +929,19 @@ export class EMI {
       }
 
       static fromBuffer(buffer: Buffer): LSystemBroadcastInd {
-        if (buffer.readUInt8(0) !== MESSAGE_CODE_FIELD["L_SystemBroadcast.ind"]["EMI2/IMI2"].value) {
+        if (buffer[0] !== MESSAGE_CODE_FIELD["L_SystemBroadcast.ind"]["EMI2/IMI2"].value) {
           throw new Error("This messageCode is not L_SystemBroadcast.ind");
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField1 = new ControlField(controlFieldByte);
+        const controlField1 = new ControlField(buffer[1]);
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(2), ".");
 
-        const sourceAddressBuf = buffer.subarray(2, 4);
-        const sourceAddress = KNXHelper.GetAddress(sourceAddressBuf, ".");
-
-        const octet6 = buffer.readUInt8(6);
+        const octet6 = buffer[6];
         const addressType = (octet6 >> 7) & 0x01;
         const length = octet6 & 0x0f;
 
-        const destinationAddressBuf = buffer.subarray(4, 6);
         const destinationAddress = KNXHelper.GetAddress(
-          destinationAddressBuf,
+          buffer.readUInt16BE(4),
           addressType === AddressType.GROUP ? "/" : ".",
         );
 
@@ -1028,14 +981,15 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.TPDU.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField1.buffer.copy(buffer, 1); // Octet 2: Control
-        buffer.writeUInt8(0x00, 2); // Octet 3: unused
-        buffer.writeUInt8(0x00, 3); // Octet 6: unused (LG high in diagram, but treated as unused)
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4); // Octets 5-6: Destination Address
-        buffer.writeUInt8(this.TPDU.length, 6); // Octet 7: LG (octet count)
-        this.TPDU.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        const tpduLen = this.TPDU.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField1.value; // Octet 2: Control
+        buffer[2] = 0x00; // Octet 3: unused
+        buffer[3] = 0x00; // Octet 6: unused (LG high in diagram, but treated as unused)
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4); // Octets 5-6: Destination Address
+        buffer[6] = tpduLen & 0xff; // Octet 7: LG (octet count)
+        this.TPDU.writeTo(buffer, 7); // Octet 8...n: TPDU
         return buffer;
       }
 
@@ -1059,19 +1013,15 @@ export class EMI {
         if (buffer.length < 7) {
           throw new Error("Buffer too short for N_Data_Individual.req message.");
         }
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(
             `Invalid message code for N_Data_Individual.req. Expected ${messageCode}, got ${buffer.readUInt8(0)}`,
           );
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField = new ControlField(controlFieldByte);
-
-        const destinationAddressBuf = buffer.subarray(4, 6);
-        const destinationAddress = KNXHelper.GetAddress(destinationAddressBuf, ".");
-
-        const length = buffer.readUInt8(6) & 0x0f; // Octet 7: LG (lower 4 bits)
+        const controlField = new ControlField(buffer[1]);
+        const destinationAddress = KNXHelper.GetAddress(buffer.readUInt16BE(4), ".");
+        const length = buffer[6] & 0x0f; // Octet 7: LG (lower 4 bits)
 
         if (buffer.length < 7 + length) {
           throw new Error(`Buffer length mismatch. Expected at least ${7 + length} bytes, got ${buffer.length}`);
@@ -1105,14 +1055,15 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.TPDU.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField1.buffer.copy(buffer, 1); // Octet 2: Control
-        buffer.writeUInt8(0x00, 2); // Octet 3: unused
-        buffer.writeUInt8(0x00, 3); // Octet 4: unused (LG high in diagram, but treated as unused)
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4); // Octets 5-6: Destination Address
-        buffer.writeUInt8(this.TPDU.length & 0x0f, 6); // Octet 7: LG (octet count)
-        this.TPDU.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        const tpduLen = this.TPDU.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField1.value; // Octet 2: Control
+        buffer[2] = 0x00; // Octet 3: unused
+        buffer[3] = 0x00; // Octet 4: unused (LG high in diagram, but treated as unused)
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4); // Octets 5-6: Destination Address
+        buffer[6] = tpduLen & 0x0f; // Octet 7: LG (octet count)
+        this.TPDU.writeTo(buffer, 7); // Octet 8...n: TPDU
         return buffer;
       }
 
@@ -1137,19 +1088,15 @@ export class EMI {
         if (buffer.length < 7) {
           throw new Error("Buffer too short for N_Data_Individual.con message.");
         }
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(
             `Invalid message code for N_Data_Individual.con. Expected ${messageCode}, got ${buffer.readUInt8(0)}`,
           );
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField = new ControlField(controlFieldByte);
-
-        const destinationAddressBuf = buffer.subarray(4, 6);
-        const destinationAddress = KNXHelper.GetAddress(destinationAddressBuf, ".");
-
-        const length = buffer.readUInt8(6) & 0x0f; // Octet 7: LG (lower 4 bits)
+        const controlField = new ControlField(buffer[1]);
+        const destinationAddress = KNXHelper.GetAddress(buffer.readUInt16BE(4), ".");
+        const length = buffer[6] & 0x0f; // Octet 7: LG (lower 4 bits)
 
         if (buffer.length < 7 + length) {
           throw new Error(`Buffer length mismatch. Expected at least ${7 + length} bytes, got ${buffer.length}`);
@@ -1197,14 +1144,15 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.TPDU.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField1.buffer.copy(buffer, 1); // Octet 2: Control
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2); // Octets 3-4: Source Address
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4); // Octets 5-6: Destination Address
+        const tpduLen = this.TPDU.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField1.value; // Octet 2: Control
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2); // Octets 3-4: Source Address
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4); // Octets 5-6: Destination Address
         // Octet 7: hop_count_type (bits 6-4) | octet count (LG) (bits 3-0)
-        buffer.writeUInt8(((this.hopCount & 0x0f) << 4) | (this.TPDU.length & 0x0f), 6);
-        this.TPDU.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        buffer[6] = ((this.hopCount & 0x0f) << 4) | (tpduLen & 0x0f);
+        this.TPDU.writeTo(buffer, 7); // Octet 8...n: TPDU
         return buffer;
       }
 
@@ -1230,22 +1178,17 @@ export class EMI {
         if (buffer.length < 7) {
           throw new Error("Buffer too short for N_Data_Individual.ind message.");
         }
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(
             `Invalid message code for N_Data_Individual.ind. Expected ${messageCode}, got ${buffer.readUInt8(0)}`,
           );
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField = new ControlField(controlFieldByte);
+        const controlField = new ControlField(buffer[1]);
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(2), ".");
+        const destinationAddress = KNXHelper.GetAddress(buffer.readUInt16BE(4), ".");
 
-        const sourceAddressBuf = buffer.subarray(2, 4);
-        const sourceAddress = KNXHelper.GetAddress(sourceAddressBuf, ".");
-
-        const destinationAddressBuf = buffer.subarray(4, 6);
-        const destinationAddress = KNXHelper.GetAddress(destinationAddressBuf, ".");
-
-        const octet7 = buffer.readUInt8(6);
+        const octet7 = buffer[6];
         const hopCount = (octet7 >> 4) & 0x0f; // Octet 7: Hop Count (upper 4 bits)
         const length = octet7 & 0x0f; // Octet 7: LG (lower 4 bits)
 
@@ -1287,14 +1230,15 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.tpdu.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField1.buffer.copy(buffer, 1); // Octet 2: Control
+        const tpduLen = this.tpdu.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField1.value; // Octet 2: Control
         buffer.writeUInt16BE(0x0000, 2); // Octets 3-4: unused (Source Address)
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4); // Octets 5-6: Destination Address
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4); // Octets 5-6: Destination Address
         // Octet 7: hop_count_type (bits 7-4, default 0) | octet count (LG) (bits 3-0)
-        buffer.writeUInt8(this.tpdu.length & 0x0f, 6); // Default hop_count_type is 0
-        this.tpdu.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        buffer[6] = tpduLen & 0x0f; // Default hop_count_type is 0
+        this.tpdu.writeTo(buffer, 7); // Octet 8...n: TPDU
         return buffer;
       }
 
@@ -1319,19 +1263,15 @@ export class EMI {
         if (buffer.length < 7) {
           throw new Error("Buffer too short for N_Data_Group.req message.");
         }
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(
             `Invalid message code for N_Data_Group.req. Expected ${messageCode}, got ${buffer.readUInt8(0)}`,
           );
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField = new ControlField(controlFieldByte);
-
-        const destinationAddressBuf = buffer.subarray(4, 6);
-        const destinationAddress = KNXHelper.GetAddress(destinationAddressBuf, "/"); // Dirección de Grupo
-
-        const length = buffer.readUInt8(6) & 0x0f; // Octet 7: LG (lower 4 bits), upper 4 bits unused (hop count = 0)
+        const controlField = new ControlField(buffer[1]);
+        const destinationAddress = KNXHelper.GetAddress(buffer.readUInt16BE(4), "/"); // Dirección de Grupo
+        const length = buffer[6] & 0x0f; // Octet 7: LG (lower 4 bits), upper 4 bits unused (hop count = 0)
 
         if (buffer.length < 7 + length) {
           throw new Error(`Buffer length mismatch. Expected at least ${7 + length} bytes, got ${buffer.length}`);
@@ -1365,13 +1305,14 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.tpdu.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField1.buffer.copy(buffer, 1); // Octet 2: Control
+        const tpduLen = this.tpdu.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField1.value; // Octet 2: Control
         buffer.writeUInt16BE(0x0000, 2); // Octets 3-4: unused (Source Address)
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4); // Octets 5-6: Destination Address
-        buffer.writeUInt8(this.tpdu.length & 0x0f, 6); // Octet 7: LG (octet count), upper 4 bits unused
-        this.tpdu.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4); // Octets 5-6: Destination Address
+        buffer[6] = tpduLen & 0x0f; // Octet 7: LG (octet count), upper 4 bits unused
+        this.tpdu.writeTo(buffer, 7); // Octet 8...n: TPDU
         return buffer;
       }
 
@@ -1396,19 +1337,15 @@ export class EMI {
         if (buffer.length < 7) {
           throw new Error("Buffer too short for N_Data_Group.con message.");
         }
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(
             `Invalid message code for N_Data_Group.con. Expected ${messageCode}, got ${buffer.readUInt8(0)}`,
           );
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField = new ControlField(controlFieldByte);
-
-        const destinationAddressBuf = buffer.subarray(4, 6);
-        const destinationAddress = KNXHelper.GetAddress(destinationAddressBuf, "/"); // Dirección de Grupo
-
-        const length = buffer.readUInt8(6) & 0x0f; // Octet 7: LG (lower 4 bits), upper 4 bits unused
+        const controlField = new ControlField(buffer[1]);
+        const destinationAddress = KNXHelper.GetAddress(buffer.readUInt16BE(4), "/"); // Dirección de Grupo
+        const length = buffer[6] & 0x0f; // Octet 7: LG (lower 4 bits), upper 4 bits unused
 
         if (buffer.length < 7 + length) {
           throw new Error(`Buffer length mismatch. Expected at least ${7 + length} bytes, got ${buffer.length}`);
@@ -1456,14 +1393,15 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.tpdu.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField1.buffer.copy(buffer, 1); // Octet 2: Control
+        const tpduLen = this.tpdu.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField1.value; // Octet 2: Control
         buffer.writeUInt16BE(0x0000, 2); // Octets 3-4: unused (Source Address in diagram, but text implies unused for Group.ind)
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4); // Octets 5-6: Destination Address
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4); // Octets 5-6: Destination Address
         // Octet 7: hop_count_type (bits 7-4) | octet count (LG) (bits 3-0)
-        buffer.writeUInt8(((this.hopCount & 0x0f) << 4) | (this.tpdu.length & 0x0f), 6);
-        this.tpdu.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        buffer[6] = ((this.hopCount & 0x0f) << 4) | (tpduLen & 0x0f);
+        this.tpdu.writeTo(buffer, 7); // Octet 8...n: TPDU
         return buffer;
       }
 
@@ -1490,22 +1428,17 @@ export class EMI {
         if (buffer.length < 7) {
           throw new Error("Buffer too short for N_Data_Group.ind message.");
         }
-        if (buffer.readUInt8(0) !== messageCode) {
+        if (buffer[0] !== messageCode) {
           throw new Error(
             `Invalid message code for N_Data_Group.ind. Expected ${messageCode}, got ${buffer.readUInt8(0)}`,
           );
         }
 
-        const controlFieldByte = buffer.readUInt8(1);
-        const controlField = new ControlField(controlFieldByte);
+        const controlField = new ControlField(buffer[1]);
+        const sourceAddress = KNXHelper.GetAddress(buffer.readUInt16BE(2), "."); // Dirección Individual
+        const destinationAddress = KNXHelper.GetAddress(buffer.readUInt16BE(4), "/"); // Dirección de Grupo
 
-        const sourceAddressBuf = buffer.subarray(2, 4);
-        const sourceAddress = KNXHelper.GetAddress(sourceAddressBuf, "."); // Dirección Individual
-
-        const destinationAddressBuf = buffer.subarray(4, 6);
-        const destinationAddress = KNXHelper.GetAddress(destinationAddressBuf, "/"); // Dirección de Grupo
-
-        const octet7 = buffer.readUInt8(6);
+        const octet7 = buffer[6];
         const hopCount = (octet7 >> 4) & 0x0f; // Octet 7: Hop Count (upper 4 bits)
         const length = octet7 & 0x0f; // Octet 7: LG (lower 4 bits)
 
@@ -1539,14 +1472,15 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.tpdu.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField1.buffer.copy(buffer, 1); // Octet 2: Control
+        const tpduLen = this.tpdu.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField1.value; // Octet 2: Control
         buffer.writeUInt16BE(0x0000, 2); // Octets 3-4: unused (Source Address)
         buffer.writeUInt16BE(0x0000, 4); // Octets 5-6: unused (Destination Address)
         // Octet 7: hop_count_type (bits 7-4, default 0) | octet count (LG) (bits 3-0)
-        buffer.writeUInt8((this.hopCount << 4) | (this.tpdu.length & 0x0f), 6); // Default hop_count_type is 0
-        this.tpdu.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        buffer[6] = ((this.hopCount << 4) | (tpduLen & 0x0f)) & 0xff; // Default hop_count_type is 0
+        this.tpdu.writeTo(buffer, 7); // Octet 8...n: TPDU
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
         return buffer;
       }
@@ -1603,13 +1537,14 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.tpdu.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField.buffer.copy(buffer, 1); // Octet 2: Control
+        const tpduLen = this.tpdu.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField.value; // Octet 2: Control
         buffer.writeUInt16BE(0x0000, 2); // Octets 3-4: unused (Source Address)
         buffer.writeUInt16BE(0x0000, 4); // Octets 5-6: unused (Destination Address)
-        buffer.writeUInt8(this.tpdu.length & 0x0f, 6); // Octet 7: LG (octet count), upper 4 bits unused
-        this.tpdu.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        buffer[6] = tpduLen & 0x0f; // Octet 7: LG (octet count), upper 4 bits unused
+        this.tpdu.writeTo(buffer, 7); // Octet 8...n: TPDU
         return buffer;
       }
 
@@ -1695,14 +1630,15 @@ export class EMI {
        * @returns The Buffer representation of the message.
        */
       toBuffer(): Buffer {
-        const buffer = Buffer.alloc(7 + this.tpdu.length);
-        buffer.writeUInt8(this.messageCode, 0); // Octet 1: m_code
-        this.controlField1.buffer.copy(buffer, 1); // Octet 2: Control
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2); // Octets 3-4: Source Address
+        const tpduLen = this.tpdu.length;
+        const buffer = Buffer.alloc(7 + tpduLen);
+        buffer[0] = this.messageCode; // Octet 1: m_code
+        buffer[1] = this.controlField1.value; // Octet 2: Control
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2); // Octets 3-4: Source Address
         buffer.writeUInt16BE(0x0000, 4); // Octets 5-6: unused (Destination Address)
         // Octet 7: hop_count_type (bits 7-4) | octet count (LG) (bits 3-0)
-        buffer.writeUInt8(((this.hopCount & 0x0f) << 4) | (this.tpdu.length & 0x0f), 6);
-        this.tpdu.toBuffer().copy(buffer, 7); // Octet 8...n: TPDU
+        buffer[6] = ((this.hopCount & 0x0f) << 4) | (tpduLen & 0x0f);
+        this.tpdu.writeTo(buffer, 7); // Octet 8...n: TPDU
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
         return buffer;
       }
@@ -1965,9 +1901,9 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(6);
-        buffer.writeUInt8(this.messageCode, 0);
-        buffer.writeUInt8(this.control, 1);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
         return buffer;
       }
@@ -2013,9 +1949,9 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(6);
-        buffer.writeUInt8(this.messageCode, 0);
-        buffer.writeUInt8(this.control, 1);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 2);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 2);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
         return buffer;
       }
@@ -2058,9 +1994,9 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(6);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.control.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
         return buffer;
       }
@@ -2127,8 +2063,8 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(6);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.control.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control.value;
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
         return buffer;
       }
@@ -2156,8 +2092,8 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(6);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.control.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control.value;
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
         return buffer;
       }
@@ -2191,10 +2127,10 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.apdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (buffer.length & 0x0f);
-        this.apdu.toBuffer().copy(buffer, 7);
+        this.apdu.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1); // Calculate FCS
         return buffer;
       }
@@ -2239,11 +2175,11 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.apdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.control.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control.value;
         // Octetos 2-5 no utilizados
         buffer[6] |= buffer.length & 0x0f;
-        this.apdu.toBuffer().copy(buffer, 7);
+        this.apdu.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2285,12 +2221,12 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.apdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
         // Octeto 5-6 no utilizados
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (this.apdu.length & 0x0f);
-        this.apdu.toBuffer().copy(buffer, 7);
+        this.apdu.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2343,11 +2279,11 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.apdu.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
         // Octetos 3-6 no utilizados
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (this.apdu.length & 0x0f);
-        this.apdu.toBuffer().copy(buffer, 7);
+        this.apdu.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2389,8 +2325,8 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.data.length); // Tamaño mínimo según documento
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
         buffer[6] = this.data.length & 0x0f;
         buffer[7] = 0; // El buffer en la posicion 8 debe ser la otra parte del APCI con APDU
         KNXHelper.WriteData(buffer, this.data, 7);
@@ -2430,11 +2366,11 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
         // Octetos 3-6 no utilizados
         buffer[6] |= this.APDU.length & 0x0f;
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2478,11 +2414,11 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (this.APDU.length & 0x0f);
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2535,11 +2471,11 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         buffer[6] = this.APDU.length & 0x0f;
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2599,12 +2535,12 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (this.APDU.length & 0x0f);
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2665,10 +2601,10 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (this.APDU.length & 0x0f); // podría no ser usado
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2710,9 +2646,9 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        this.APDU.toBuffer().copy(buffer, 7);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        this.APDU.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2754,11 +2690,11 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (this.APDU.length & 0x0f);
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
       }
@@ -2807,9 +2743,9 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(7);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.control.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.pollingGroup).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.pollingGroup), 4);
         buffer[6] = this.numberOfSlots & 0x0f;
         // No hay checksum en este mensaje según el documento
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
@@ -2863,10 +2799,10 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(7 + this.pollData.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.control.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
-        KNXHelper.GetAddress_(this.pollingGroup).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.pollingGroup), 4);
         buffer[6] = this.nrOfSlots & 0x0f;
         this.pollData.copy(buffer, 7);
         // No hay checksum en este mensaje según el documento
@@ -2932,9 +2868,9 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(6);
-        buffer.writeUInt8(this.messageCode, 0);
+        buffer[0] = this.messageCode;
         // Octeto 2 no utilizado
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
         // Octetos 5-6 no utilizados o 0x00
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3007,11 +2943,11 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
         // Octetos 2-5 no utilizados
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (this.APDU.length & 0x0f);
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         buffer[7] = 0x02;
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3064,11 +3000,11 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
         // Octetos 3-6 no utilizados
         buffer[6] |= this.APDU.length & 0x0f;
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         buffer[7] = 0x02;
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3110,12 +3046,12 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.APDU.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
         // Octetos 5-6 no utilizados
         buffer[6] |= this.APDU.length & 0x0f;
-        this.APDU.toBuffer().copy(buffer, 7);
+        this.APDU.writeTo(buffer, 7);
         buffer[7] = 0x02;
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3167,15 +3103,15 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(8 + this.data.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
         // Octetos 2-4 no utilizados
-        buffer.writeUInt8(this.sap, 5);
+        buffer[5] = this.sap & 0xff;
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (this.data.length & 0x0f);
-        const apci = this.apci.packNumber();
+        const apciVal = this.apci.value;
         // Esta escritura del APCI se tiene que hacer antes debido a la logica de escritura del metodo WriteData
-        buffer[7] = apci[0];
-        buffer[8] = apci[1];
+        buffer[7] = (apciVal >> 8) & 0x03;
+        buffer[8] = apciVal & 0xff;
         KNXHelper.WriteData(buffer, this.data, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3237,14 +3173,14 @@ export class EMI {
       toBuffer(): Buffer {
         const totalLength = this.data.length;
         const buffer = Buffer.alloc(8 + totalLength);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        buffer.writeUInt8(this.sap, 5);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer[5] = this.sap & 0xff;
         buffer[6] |= totalLength & 0x0f;
-        const apci = this.apci.packNumber();
+        const apciVal = this.apci.value;
         // Esta escritura del APCI se tiene que hacer antes debido a la logica de escritura del metodo WriteData
-        buffer[7] = apci[0];
-        buffer[8] = apci[1];
+        buffer[7] = (apciVal >> 8) & 0x03;
+        buffer[8] = apciVal & 0xff;
         KNXHelper.WriteData(buffer, this.data, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3295,14 +3231,14 @@ export class EMI {
       toBuffer(): Buffer {
         const totalLength = this.data.length;
         const buffer = Buffer.alloc(8 + totalLength);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        buffer.writeUInt8(this.sap, 5);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer[5] = this.sap & 0xff;
         buffer[6] |= totalLength & 0x0f;
-        const apci = this.apci.packNumber();
+        const apciVal = this.apci.value;
         // Esta escritura del APCI se tiene que hacer antes debido a la logica de escritura del metodo WriteData
-        buffer[7] = apci[0];
-        buffer[8] = apci[1];
+        buffer[7] = (apciVal >> 8) & 0x03;
+        buffer[8] = apciVal & 0xff;
         KNXHelper.WriteData(buffer, this.data, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3355,13 +3291,13 @@ export class EMI {
       toBuffer(): Buffer {
         const totalLength = this.data.length;
         const buffer = Buffer.alloc(8 + totalLength);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         buffer[6] |= ((this.hopCount & 0x07) << 4) | (totalLength & 0x0f);
-        const apci = this.apci.packNumber();
-        buffer[7] = apci[0];
-        buffer[8] = apci[1];
+        const apciVal = this.apci.value;
+        buffer[7] = (apciVal >> 8) & 0x03;
+        buffer[8] = apciVal & 0xff;
         KNXHelper.WriteData(buffer, this.data, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3416,13 +3352,13 @@ export class EMI {
       toBuffer(): Buffer {
         const totalLength = this.data.length;
         const buffer = Buffer.alloc(8 + totalLength);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         buffer[6] |= totalLength & 0x0f;
-        const apci = this.apci.packNumber();
-        buffer[7] = apci[0];
-        buffer[8] = apci[1];
+        const apciVal = this.apci.value;
+        buffer[7] = (apciVal >> 8) & 0x03;
+        buffer[8] = apciVal & 0xff;
         KNXHelper.WriteData(buffer, this.data, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3474,14 +3410,14 @@ export class EMI {
       toBuffer(): Buffer {
         const totalLength = this.data.length;
         const buffer = Buffer.alloc(8 + totalLength);
-        buffer.writeUInt8(this.messageCode, 0);
-        this.controlField1.buffer.copy(buffer, 1);
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
-        KNXHelper.GetAddress_(this.destinationAddress).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.controlField1.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.destinationAddress), 4);
         buffer[6] |= totalLength & 0x0f;
-        const apci = this.apci.packNumber();
-        buffer[7] = apci[0];
-        buffer[8] = apci[1];
+        const apciVal = this.apci.value;
+        buffer[7] = (apciVal >> 8) & 0x03;
+        buffer[8] = apciVal & 0xff;
         KNXHelper.WriteData(buffer, this.data, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3537,10 +3473,10 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(7);
-        buffer.writeUInt8(this.messageCode, 0);
+        buffer[0] = this.messageCode;
         // Octeto 3-4 no utilizados
-        buffer[1] = this.control.buffer.readUInt8();
-        KNXHelper.GetAddress_(this.pollingGroup).copy(buffer, 4);
+        buffer[1] = this.control.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.pollingGroup), 4);
         buffer[6] = this.numberOfSlots & 0x0f;
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
         return buffer;
@@ -3589,10 +3525,10 @@ export class EMI {
 
       toBuffer(): Buffer {
         const buffer = Buffer.alloc(7 + this.pollData.length);
-        buffer.writeUInt8(this.messageCode, 0);
-        buffer[1] = this.control.buffer.readUInt8();
-        KNXHelper.GetAddress_(this.sourceAddress).copy(buffer, 2);
-        KNXHelper.GetAddress_(this.pollingGroup).copy(buffer, 4);
+        buffer[0] = this.messageCode;
+        buffer[1] = this.control.value;
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.sourceAddress), 2);
+        buffer.writeUInt16BE(KNXHelper.addressToUint16(this.pollingGroup), 4);
         buffer[6] = this.numberOfSlots & 0x0f;
         this.pollData.copy(buffer, 7);
         // buffer.writeUInt8(checksum(buffer.subarray(0, buffer.length - 1)), buffer.length - 1);
@@ -4256,6 +4192,43 @@ export class EMI {
       }
     },
   } as const;
+
+  static {
+    const groups = [
+      EMI.LayerAccess,
+      EMI.BusmonitorEMI,
+      EMI.DataLinkLayerEMI,
+      EMI.NetworkLayerEMI,
+      EMI.TransportLayerEMI,
+      EMI.ApplicationLayerEMI,
+    ];
+    for (const [key, val] of Object.entries(MESSAGE_CODE_FIELD)) {
+      if (!val) continue;
+      const codes = val as Record<string, { value: number }>;
+      const emi2Code = codes["EMI2/IMI2"]?.value;
+      if (typeof emi2Code === "number" && emi2Code >= 0 && emi2Code < 256 && EMI._serviceNameByCode[emi2Code] === undefined) {
+        EMI._serviceNameByCode[emi2Code] = key;
+        for (const group of groups) {
+          const ServiceClass = (group as any)[key];
+          if (ServiceClass && typeof ServiceClass.fromBuffer === "function") {
+            EMI._fromBufferTable[emi2Code] = ServiceClass.fromBuffer;
+            break;
+          }
+        }
+      }
+      const cemiCode = codes["CEMI"]?.value;
+      if (typeof cemiCode === "number" && cemiCode >= 0 && cemiCode < 256 && EMI._serviceNameByCode[cemiCode] === undefined) {
+        EMI._serviceNameByCode[cemiCode] = key;
+        for (const group of groups) {
+          const ServiceClass = (group as any)[key];
+          if (ServiceClass && typeof ServiceClass.fromBuffer === "function") {
+            EMI._fromBufferTable[cemiCode] = ServiceClass.fromBuffer;
+            break;
+          }
+        }
+      }
+    }
+  }
 }
 
 // !! Type check in all class

@@ -115,16 +115,48 @@ export function decodeScf(byte: number): SecurityControlField | null {
   };
 }
 
+const EMPTY_BUFFER = Buffer.alloc(0);
+const TWO_POW_32 = 0x100000000;
+const BYTE_1_CACHE: Buffer[] = Array.from({ length: 256 }, (_, i) => Buffer.from([i]));
+
+/**
+ * Encodes a 48-bit unsigned sequence number (`0..0xFFFFFFFFFFFF`) into `buf` at `offset` (6 bytes BE).
+ */
+export function encodeSeqNr48Into(buf: Buffer, offset: number, seq: bigint | number): void {
+  if (typeof seq === "number") {
+    const val = Math.trunc(seq);
+    if (!Number.isFinite(val) || val < 0 || val > 0xffffffffffff) {
+      throw new RangeError(`KNX Data Secure sequence number out of 48-bit range: ${seq}`);
+    }
+    const high = Math.floor(val / TWO_POW_32);
+    const low = val >>> 0;
+    buf[offset] = (high >>> 8) & 0xff;
+    buf[offset + 1] = high & 0xff;
+    buf[offset + 2] = (low >>> 24) & 0xff;
+    buf[offset + 3] = (low >>> 16) & 0xff;
+    buf[offset + 4] = (low >>> 8) & 0xff;
+    buf[offset + 5] = low & 0xff;
+    return;
+  }
+  if (seq < 0n || seq > MAX_SEQ_NR_48) {
+    throw new RangeError(`KNX Data Secure sequence number out of 48-bit range: ${seq.toString()}`);
+  }
+  const high = Number((seq >> 32n) & 0xffffn);
+  const low = Number(seq & 0xffffffffn);
+  buf[offset] = (high >>> 8) & 0xff;
+  buf[offset + 1] = high & 0xff;
+  buf[offset + 2] = (low >>> 24) & 0xff;
+  buf[offset + 3] = (low >>> 16) & 0xff;
+  buf[offset + 4] = (low >>> 8) & 0xff;
+  buf[offset + 5] = low & 0xff;
+}
+
 /**
  * Encodes a 48-bit unsigned sequence number (`0..0xFFFFFFFFFFFF`) as a 6-octet big-endian Buffer (03_03_07 §5.3.1 Fig. 108).
  */
 export function encodeSeqNr48(seq: bigint | number): Buffer {
-  const val = typeof seq === "bigint" ? seq : BigInt(Math.trunc(seq));
-  if (val < 0n || val > MAX_SEQ_NR_48) {
-    throw new RangeError(`KNX Data Secure sequence number out of 48-bit range: ${val.toString()}`);
-  }
   const buf = Buffer.alloc(DATA_SECURE_SEQ_LENGTH);
-  buf.writeUIntBE(Number(val), 0, DATA_SECURE_SEQ_LENGTH);
+  encodeSeqNr48Into(buf, 0, seq);
   return buf;
 }
 
@@ -135,7 +167,31 @@ export function decodeSeqNr48(buf: Buffer, offset: number = 0): bigint {
   if (buf.length < offset + DATA_SECURE_SEQ_LENGTH) {
     throw new Error(`Buffer too short for 6-byte sequence number (len=${buf.length}, offset=${offset})`);
   }
-  return BigInt(buf.readUIntBE(offset, DATA_SECURE_SEQ_LENGTH));
+  const high = (buf[offset] << 8) | buf[offset + 1];
+  const low = ((buf[offset + 2] << 24) | (buf[offset + 3] << 16) | (buf[offset + 4] << 8) | buf[offset + 5]) >>> 0;
+  return BigInt(high * TWO_POW_32 + low);
+}
+
+function writeAddress2Into(target: Buffer, offset: number, addr: string | number | Buffer): void {
+  if (typeof addr === "number") {
+    const u16 = addr & 0xffff;
+    target[offset] = (u16 >>> 8) & 0xff;
+    target[offset + 1] = u16 & 0xff;
+    return;
+  }
+  if (typeof addr === "string") {
+    const u16 = KNXHelper.addressToUint16(addr);
+    target[offset] = (u16 >>> 8) & 0xff;
+    target[offset + 1] = u16 & 0xff;
+    return;
+  }
+  if (Buffer.isBuffer(addr)) {
+    if (addr.length !== 2) throw new Error(`Expected 2-byte KNX address buffer, got ${addr.length}`);
+    target[offset] = addr[0];
+    target[offset + 1] = addr[1];
+    return;
+  }
+  throw new TypeError("Invalid KNX address");
 }
 
 /**
@@ -146,12 +202,9 @@ export function normalizeAddress2(addr: string | number | Buffer): Buffer {
     if (addr.length !== 2) throw new Error(`Expected 2-byte KNX address buffer, got ${addr.length}`);
     return Buffer.from(addr);
   }
-  if (typeof addr === "number") {
-    const buf = Buffer.alloc(2);
-    buf.writeUInt16BE(addr & 0xffff, 0);
-    return buf;
-  }
-  return KNXHelper.GetAddress_(addr);
+  const buf = Buffer.alloc(2);
+  writeAddress2Into(buf, 0, addr);
+  return buf;
 }
 
 /**
@@ -175,7 +228,10 @@ export function computeDataSecureAtByte(
  * Bits 15..10 = top 6 bits of `tpciByte`, bits 9..0 = `0x3F1` (`1111110001b`).
  */
 export function buildDataSecureTpciApci(tpciByte: number): Buffer {
-  return Buffer.from([(tpciByte & 0xfc) | ((APCI_DATA_SECURE >> 8) & 0x03), APCI_DATA_SECURE & 0xff]);
+  const buf = Buffer.alloc(2);
+  buf[0] = (tpciByte & 0xfc) | ((APCI_DATA_SECURE >> 8) & 0x03);
+  buf[1] = APCI_DATA_SECURE & 0xff;
+  return buf;
 }
 
 /**
@@ -198,14 +254,19 @@ export function buildDataSecureB0(
   if (payloadLength < 0 || payloadLength > MAX_DATA_SECURE_PAYLOAD_LENGTH) {
     throw new RangeError(`KNX Data Secure payload length q out of range: ${payloadLength}`);
   }
-  return Buffer.concat([
-    seqOrRandom6,
-    sa2,
-    da2,
-    Buffer.from([0x00, atByte & 0xff]),
-    tpciApciSec2,
-    Buffer.from([0x00, payloadLength & 0xff]),
-  ]);
+  const out = Buffer.alloc(16);
+  seqOrRandom6.copy(out, 0, 0, 6);
+  out[6] = sa2[0];
+  out[7] = sa2[1];
+  out[8] = da2[0];
+  out[9] = da2[1];
+  out[10] = 0x00;
+  out[11] = atByte & 0xff;
+  out[12] = tpciApciSec2[0];
+  out[13] = tpciApciSec2[1];
+  out[14] = 0x00;
+  out[15] = payloadLength & 0xff;
+  return out;
 }
 
 /**
@@ -217,52 +278,19 @@ export function buildDataSecureCtr0(seqOrRandom6: Buffer, sa2: Buffer, da2: Buff
   if (seqOrRandom6.length !== DATA_SECURE_SEQ_LENGTH) throw new Error("seqOrRandom6 must be 6 bytes");
   if (sa2.length !== 2) throw new Error("sa2 must be 2 bytes");
   if (da2.length !== 2) throw new Error("da2 must be 2 bytes");
-  return Buffer.concat([seqOrRandom6, sa2, da2, Buffer.from([0x00, 0x00, 0x00, 0x00, 0x01, 0x00])]);
-}
-
-function aes128EcbBlock(key: Buffer, block16: Buffer): Buffer {
-  const cipher = crypto.createCipheriv("aes-128-ecb", key, null);
-  cipher.setAutoPadding(false);
-  return Buffer.concat([cipher.update(block16), cipher.final()]);
-}
-
-/**
- * Generates the KNX Data Security CTR keystream blocks `S0` (first 4 bytes for MAC, remaining 12 bytes
- * start payload keystream) followed by `S1..Sn` (03_03_07 Annex A.3 steps 5–7 & Fig. 121).
- */
-function generateKeystream(
-  key: Buffer,
-  ctr0: Buffer,
-  payloadLength: number,
-): { s0Mac4: Buffer; payloadStream: Buffer } {
-  if (key.length !== KNX_KEY_SIZE) throw new Error(`Invalid AES-128 key length: ${key.length}`);
-  if (ctr0.length !== AES_BLOCK_SIZE) throw new Error(`Invalid Ctr0 length: ${ctr0.length}`);
-  if (payloadLength < 0 || payloadLength > MAX_DATA_SECURE_PAYLOAD_LENGTH) {
-    throw new RangeError(`Payload length out of range: ${payloadLength}`);
-  }
-
-  const s0 = aes128EcbBlock(key, ctr0);
-  const s0Mac4 = Buffer.from(s0.subarray(0, DATA_SECURE_MAC_LENGTH));
-  if (payloadLength === 0) {
-    return { s0Mac4, payloadStream: Buffer.alloc(0) };
-  }
-
-  // S = LSB96(S0) | S1 | S2 | ... | Sn (03_03_07 Annex A.3 step 7)
-  const chunks: Buffer[] = [s0.subarray(DATA_SECURE_MAC_LENGTH)];
-  let available = AES_BLOCK_SIZE - DATA_SECURE_MAC_LENGTH; // 12 bytes from S0
-  let j = 1;
-  while (available < payloadLength) {
-    const ctrj = Buffer.from(ctr0);
-    ctrj[15] = j & 0xff;
-    chunks.push(aes128EcbBlock(key, ctrj));
-    available += AES_BLOCK_SIZE;
-    j++;
-  }
-
-  return {
-    s0Mac4,
-    payloadStream: Buffer.concat(chunks).subarray(0, payloadLength),
-  };
+  const out = Buffer.alloc(16);
+  seqOrRandom6.copy(out, 0, 0, 6);
+  out[6] = sa2[0];
+  out[7] = sa2[1];
+  out[8] = da2[0];
+  out[9] = da2[1];
+  out[10] = 0x00;
+  out[11] = 0x00;
+  out[12] = 0x00;
+  out[13] = 0x00;
+  out[14] = 0x01;
+  out[15] = 0x00;
+  return out;
 }
 
 /**
@@ -276,24 +304,18 @@ export function dataSecureCcmEncrypt(
   b0: Buffer,
   ctr0: Buffer,
   additionalData: Buffer,
-  payload: Buffer = Buffer.alloc(0),
+  payload: Buffer = EMPTY_BUFFER,
 ): { ciphertext: Buffer; mac: Buffer } {
+  if (key.length !== KNX_KEY_SIZE) throw new Error(`Invalid AES-128 key length: ${key.length}`);
+  if (ctr0.length !== AES_BLOCK_SIZE) throw new Error(`Invalid Ctr0 length: ${ctr0.length}`);
   if (payload.length > MAX_DATA_SECURE_PAYLOAD_LENGTH) {
     throw new RangeError(`KNX Data Secure payload length ${payload.length} exceeds ${MAX_DATA_SECURE_PAYLOAD_LENGTH}`);
   }
 
   const yn = calculateCbcMac(key, additionalData, payload, b0);
-  const { s0Mac4, payloadStream } = generateKeystream(key, ctr0, payload.length);
-
-  const mac = Buffer.alloc(DATA_SECURE_MAC_LENGTH);
-  for (let i = 0; i < DATA_SECURE_MAC_LENGTH; i++) {
-    mac[i] = yn[i] ^ s0Mac4[i];
-  }
-
-  const ciphertext = Buffer.alloc(payload.length);
-  for (let i = 0; i < payload.length; i++) {
-    ciphertext[i] = payload[i] ^ payloadStream[i];
-  }
+  const ctr = crypto.createCipheriv("aes-128-ctr", key, ctr0);
+  const mac = ctr.update(yn.subarray(0, DATA_SECURE_MAC_LENGTH));
+  const ciphertext = payload.length > 0 ? ctr.update(payload) : EMPTY_BUFFER;
 
   return { ciphertext, mac };
 }
@@ -310,20 +332,14 @@ export function dataSecureCcmDecrypt(
   ciphertext: Buffer,
   encryptedMac4: Buffer,
 ): Buffer | null {
+  if (key.length !== KNX_KEY_SIZE) throw new Error(`Invalid AES-128 key length: ${key.length}`);
+  if (ctr0.length !== AES_BLOCK_SIZE) throw new Error(`Invalid Ctr0 length: ${ctr0.length}`);
   if (encryptedMac4.length !== DATA_SECURE_MAC_LENGTH) return null;
   if (ciphertext.length > MAX_DATA_SECURE_PAYLOAD_LENGTH) return null;
 
-  const { s0Mac4, payloadStream } = generateKeystream(key, ctr0, ciphertext.length);
-
-  const plaintext = Buffer.alloc(ciphertext.length);
-  for (let i = 0; i < ciphertext.length; i++) {
-    plaintext[i] = ciphertext[i] ^ payloadStream[i];
-  }
-
-  const receivedMac = Buffer.alloc(DATA_SECURE_MAC_LENGTH);
-  for (let i = 0; i < DATA_SECURE_MAC_LENGTH; i++) {
-    receivedMac[i] = encryptedMac4[i] ^ s0Mac4[i];
-  }
+  const ctr = crypto.createDecipheriv("aes-128-ctr", key, ctr0);
+  const receivedMac = ctr.update(encryptedMac4);
+  const plaintext = ciphertext.length > 0 ? ctr.update(ciphertext) : EMPTY_BUFFER;
 
   const expectedYn = calculateCbcMac(key, additionalData, plaintext, b0);
   if (!macEquals(expectedYn.subarray(0, DATA_SECURE_MAC_LENGTH), receivedMac)) {
@@ -348,26 +364,57 @@ export interface DataSecureFrameContext {
   localTl?: boolean;
 }
 
-function resolveB0AndCtr0Inputs(ctx: DataSecureFrameContext): {
-  sa2: Buffer;
-  da2: Buffer;
-  atByte: number;
-  tpciApciSec2: Buffer;
-} {
-  if (ctx.localTl) {
-    return {
-      sa2: Buffer.alloc(2, 0x00),
-      da2: Buffer.alloc(2, 0x00),
-      atByte: computeDataSecureAtByte(ctx.addressType, ctx.isExtendedFrame, ctx.eff ?? 0),
-      tpciApciSec2: buildDataSecureTpciApci(0x00),
-    };
+function fillB0AndCtr0(
+  ctx: DataSecureFrameContext,
+  seqOrRandom6: Buffer,
+  payloadLength: number,
+): { b0: Buffer; ctr0: Buffer; tpciHigh: number; tpciLow: number } {
+  if (seqOrRandom6.length !== DATA_SECURE_SEQ_LENGTH) throw new Error("seqOrRandom6 must be 6 bytes");
+  if (payloadLength < 0 || payloadLength > MAX_DATA_SECURE_PAYLOAD_LENGTH) {
+    throw new RangeError(`KNX Data Secure payload length q out of range: ${payloadLength}`);
   }
-  return {
-    sa2: normalizeAddress2(ctx.sourceAddress),
-    da2: normalizeAddress2(ctx.destinationAddress),
-    atByte: computeDataSecureAtByte(ctx.addressType, ctx.isExtendedFrame, ctx.eff ?? 0),
-    tpciApciSec2: buildDataSecureTpciApci(ctx.tpciByte),
-  };
+  const b0 = Buffer.alloc(16);
+  const ctr0 = Buffer.alloc(16);
+
+  seqOrRandom6.copy(b0, 0, 0, 6);
+  seqOrRandom6.copy(ctr0, 0, 0, 6);
+
+  if (ctx.localTl) {
+    b0[6] = 0x00;
+    b0[7] = 0x00;
+    b0[8] = 0x00;
+    b0[9] = 0x00;
+    ctr0[6] = 0x00;
+    ctr0[7] = 0x00;
+    ctr0[8] = 0x00;
+    ctr0[9] = 0x00;
+  } else {
+    writeAddress2Into(b0, 6, ctx.sourceAddress);
+    writeAddress2Into(b0, 8, ctx.destinationAddress);
+    ctr0[6] = b0[6];
+    ctr0[7] = b0[7];
+    ctr0[8] = b0[8];
+    ctr0[9] = b0[9];
+  }
+
+  const tpciHigh = (ctx.tpciByte & 0xfc) | ((APCI_DATA_SECURE >> 8) & 0x03);
+  const tpciLow = APCI_DATA_SECURE & 0xff;
+
+  b0[10] = 0x00;
+  b0[11] = computeDataSecureAtByte(ctx.addressType, ctx.isExtendedFrame, ctx.eff ?? 0);
+  b0[12] = ctx.localTl ? ((APCI_DATA_SECURE >> 8) & 0x03) : tpciHigh;
+  b0[13] = tpciLow;
+  b0[14] = 0x00;
+  b0[15] = payloadLength & 0xff;
+
+  ctr0[10] = 0x00;
+  ctr0[11] = 0x00;
+  ctr0[12] = 0x00;
+  ctr0[13] = 0x00;
+  ctr0[14] = 0x01;
+  ctr0[15] = 0x00;
+
+  return { b0, ctr0, tpciHigh, tpciLow };
 }
 
 export interface BuildSADataParams extends DataSecureFrameContext {
@@ -381,6 +428,8 @@ export interface BuildSADataParams extends DataSecureFrameContext {
   toolAccess?: boolean;
   /** True for System Broadcast (`SCF.SBC = 1`). */
   systemBroadcast?: boolean;
+  /** Optional optimization hint: when false, `tpduBuffer` is lazily constructed only if accessed. */
+  buildTpduBuffer?: boolean;
 }
 
 export interface BuiltSecurePdu {
@@ -393,6 +442,40 @@ export interface BuiltSecurePdu {
   mac: Buffer;
 }
 
+function makeBuiltSecurePdu(
+  scfByte: number,
+  scf: SecurityControlField,
+  secureAsdu: Buffer,
+  mac: Buffer,
+  tpciHigh: number,
+  tpciLow: number,
+  buildTpduBuffer: boolean = true,
+): BuiltSecurePdu {
+  if (buildTpduBuffer) {
+    const tpduBuffer = Buffer.alloc(2 + secureAsdu.length);
+    tpduBuffer[0] = tpciHigh;
+    tpduBuffer[1] = tpciLow;
+    secureAsdu.copy(tpduBuffer, 2);
+    return { scfByte, scf, secureAsdu, tpduBuffer, mac };
+  }
+  let cachedTpdu: Buffer | null = null;
+  return {
+    scfByte,
+    scf,
+    secureAsdu,
+    get tpduBuffer(): Buffer {
+      if (!cachedTpdu) {
+        cachedTpdu = Buffer.alloc(2 + secureAsdu.length);
+        cachedTpdu[0] = tpciHigh;
+        cachedTpdu[1] = tpciLow;
+        secureAsdu.copy(cachedTpdu, 2);
+      }
+      return cachedTpdu;
+    },
+    mac,
+  };
+}
+
 /**
  * Builds an `S-A_Data-PDU` (Authentication + Confidentiality or Authentication only, 03_03_07 §5.1.3.4–5.1.3.5).
  */
@@ -402,9 +485,12 @@ export function buildSADataPdu(params: BuildSADataParams): BuiltSecurePdu {
     throw new Error(`Plain APDU must be at least 2 bytes (got ${params.plainApdu.length})`);
   }
 
-  // Ensure leading 6 bits are 000000b per 03_03_07 §5.1.3.1
-  const normalizedPlainApdu = Buffer.from(params.plainApdu);
-  normalizedPlainApdu[0] &= 0x03;
+  // Ensure leading 6 bits are 000000b per 03_03_07 §5.1.3.1 without copying if already clean
+  let normalizedPlainApdu = params.plainApdu;
+  if ((normalizedPlainApdu[0] & 0xfc) !== 0x00) {
+    normalizedPlainApdu = Buffer.from(normalizedPlainApdu);
+    normalizedPlainApdu[0] &= 0x03;
+  }
 
   const scf: SecurityControlField = {
     toolAccess: Boolean(params.toolAccess),
@@ -413,33 +499,46 @@ export function buildSADataPdu(params: BuildSADataParams): BuiltSecurePdu {
     service: SecureAlService.S_A_DATA,
   };
   const scfByte = encodeScf(scf);
-  const seq6 = encodeSeqNr48(params.seqNr);
+  const plainLen = normalizedPlainApdu.length;
+  const secureAsdu = Buffer.alloc(1 + DATA_SECURE_SEQ_LENGTH + plainLen + DATA_SECURE_MAC_LENGTH);
+  secureAsdu[0] = scfByte;
+  encodeSeqNr48Into(secureAsdu, 1, params.seqNr);
+  const seq6 = secureAsdu.subarray(1, 1 + DATA_SECURE_SEQ_LENGTH);
 
-  const { sa2, da2, atByte, tpciApciSec2 } = resolveB0AndCtr0Inputs(params);
-  const ctr0 = buildDataSecureCtr0(seq6, sa2, da2);
+  const { b0, ctr0, tpciHigh, tpciLow } = fillB0AndCtr0(
+    params,
+    seq6,
+    confidentiality ? plainLen : 0,
+  );
 
-  let secureAsdu: Buffer;
   let mac: Buffer;
-
   if (confidentiality) {
     // 03_03_07 §5.1.3.5.2: A = SCF, P = 000000b | Plain APDU
-    const aad = Buffer.from([scfByte]);
-    const b0 = buildDataSecureB0(seq6, sa2, da2, atByte, tpciApciSec2, normalizedPlainApdu.length);
+    const aad = BYTE_1_CACHE[scfByte];
     const enc = dataSecureCcmEncrypt(params.key, b0, ctr0, aad, normalizedPlainApdu);
     mac = enc.mac;
-    secureAsdu = Buffer.concat([aad, seq6, enc.ciphertext, enc.mac]);
+    enc.ciphertext.copy(secureAsdu, 1 + DATA_SECURE_SEQ_LENGTH);
+    mac.copy(secureAsdu, 1 + DATA_SECURE_SEQ_LENGTH + plainLen);
   } else {
     // 03_03_07 §5.1.3.4.2: A = SCF | 000000b | Plain APDU, P = empty (q = 0)
-    const aad = Buffer.concat([Buffer.from([scfByte]), normalizedPlainApdu]);
-    const b0 = buildDataSecureB0(seq6, sa2, da2, atByte, tpciApciSec2, 0);
-    const enc = dataSecureCcmEncrypt(params.key, b0, ctr0, aad, Buffer.alloc(0));
+    const aad = Buffer.alloc(1 + plainLen);
+    aad[0] = scfByte;
+    normalizedPlainApdu.copy(aad, 1);
+    const enc = dataSecureCcmEncrypt(params.key, b0, ctr0, aad, EMPTY_BUFFER);
     mac = enc.mac;
-    secureAsdu = Buffer.concat([Buffer.from([scfByte]), seq6, normalizedPlainApdu, enc.mac]);
+    normalizedPlainApdu.copy(secureAsdu, 1 + DATA_SECURE_SEQ_LENGTH);
+    mac.copy(secureAsdu, 1 + DATA_SECURE_SEQ_LENGTH + plainLen);
   }
 
-  const wireTpciApci = buildDataSecureTpciApci(params.tpciByte);
-  const tpduBuffer = Buffer.concat([wireTpciApci, secureAsdu]);
-  return { scfByte, scf, secureAsdu, tpduBuffer, mac };
+  return makeBuiltSecurePdu(
+    scfByte,
+    scf,
+    secureAsdu,
+    mac,
+    tpciHigh,
+    tpciLow,
+    params.buildTpduBuffer ?? true,
+  );
 }
 
 export type ParsedSecureAsduHeader =
@@ -496,11 +595,11 @@ export function parseSecureAsduHeader(secureAsdu: Buffer): ParsedSecureAsduHeade
     if (secureAsdu.length < 1 + DATA_SECURE_SEQ_LENGTH + 2 + DATA_SECURE_MAC_LENGTH) {
       return { valid: false, reason: `S-A_Data ASDU too short (${secureAsdu.length} bytes)` };
     }
-    const seqNrBuf = Buffer.from(secureAsdu.subarray(1, 1 + DATA_SECURE_SEQ_LENGTH));
+    const seqNrBuf = secureAsdu.subarray(1, 1 + DATA_SECURE_SEQ_LENGTH);
     const seqNr = decodeSeqNr48(seqNrBuf);
     const macStart = secureAsdu.length - DATA_SECURE_MAC_LENGTH;
-    const payloadOrCiphertext = Buffer.from(secureAsdu.subarray(1 + DATA_SECURE_SEQ_LENGTH, macStart));
-    const mac = Buffer.from(secureAsdu.subarray(macStart));
+    const payloadOrCiphertext = secureAsdu.subarray(1 + DATA_SECURE_SEQ_LENGTH, macStart);
+    const mac = secureAsdu.subarray(macStart);
     return {
       valid: true,
       service: SecureAlService.S_A_DATA,
@@ -522,7 +621,7 @@ export function parseSecureAsduHeader(secureAsdu: Buffer): ParsedSecureAsduHeade
         reason: `Invalid S-A_Sync_Req ASDU length (${secureAsdu.length}, expected ${expectedLen})`,
       };
     }
-    const seqNrLocalBuf = Buffer.from(secureAsdu.subarray(1, 7));
+    const seqNrLocalBuf = secureAsdu.subarray(1, 7);
     return {
       valid: true,
       service: SecureAlService.S_A_SYNC_REQ,
@@ -530,9 +629,9 @@ export function parseSecureAsduHeader(secureAsdu: Buffer): ParsedSecureAsduHeade
       scf,
       seqNrLocal: decodeSeqNr48(seqNrLocalBuf),
       seqNrLocalBuf,
-      serialNumber: Buffer.from(secureAsdu.subarray(7, 13)),
-      encryptedChallenge: Buffer.from(secureAsdu.subarray(13, 19)),
-      mac: Buffer.from(secureAsdu.subarray(19, 23)),
+      serialNumber: secureAsdu.subarray(7, 13),
+      encryptedChallenge: secureAsdu.subarray(13, 19),
+      mac: secureAsdu.subarray(19, 23),
     };
   }
 
@@ -546,9 +645,9 @@ export function parseSecureAsduHeader(secureAsdu: Buffer): ParsedSecureAsduHeade
     service: SecureAlService.S_A_SYNC_RES,
     scfByte,
     scf,
-    challengeXorRandom: Buffer.from(secureAsdu.subarray(1, 7)),
-    encryptedPayload: Buffer.from(secureAsdu.subarray(7, 19)),
-    mac: Buffer.from(secureAsdu.subarray(19, 23)),
+    challengeXorRandom: secureAsdu.subarray(1, 7),
+    encryptedPayload: secureAsdu.subarray(7, 19),
+    mac: secureAsdu.subarray(19, 23),
   };
 }
 
@@ -556,6 +655,8 @@ export interface DecryptSADataParams extends DataSecureFrameContext {
   key: Buffer;
   /** Secure ASDU (`SCF | SeqNr(6) | PlainOrCipherAPDU | MAC(4)`). */
   secureAsdu: Buffer;
+  /** Optional pre-parsed header from `parseSecureAsduHeader(secureAsdu)` to avoid duplicate parsing. */
+  parsedHeader?: ParsedSecureAsduHeader;
 }
 
 export interface DecryptSADataResult {
@@ -575,7 +676,7 @@ export interface DecryptSADataResult {
  * Verifies and (if confidential) decrypts an `S-A_Data-PDU` (03_03_07 §5.1.3.4.2, §5.1.3.5.2, §5.2.1.4).
  */
 export function decryptSADataPdu(params: DecryptSADataParams): DecryptSADataResult {
-  const parsed = parseSecureAsduHeader(params.secureAsdu);
+  const parsed = params.parsedHeader ?? parseSecureAsduHeader(params.secureAsdu);
   if (!parsed.valid) {
     return { ok: false, cryptoVerified: false, reservedBitsValid: false, reason: parsed.reason };
   }
@@ -588,13 +689,16 @@ export function decryptSADataPdu(params: DecryptSADataParams): DecryptSADataResu
     };
   }
 
-  const { sa2, da2, atByte, tpciApciSec2 } = resolveB0AndCtr0Inputs(params);
-  const ctr0 = buildDataSecureCtr0(parsed.seqNrBuf, sa2, da2);
+  const isAuthConf = parsed.scf.algorithmId === SecurityAlgorithmId.CCM_AUTH_CONF;
+  const { b0, ctr0 } = fillB0AndCtr0(
+    params,
+    parsed.seqNrBuf,
+    isAuthConf ? parsed.payloadOrCiphertext.length : 0,
+  );
 
   let plainApdu: Buffer;
-  if (parsed.scf.algorithmId === SecurityAlgorithmId.CCM_AUTH_CONF) {
-    const aad = Buffer.from([parsed.scfByte]);
-    const b0 = buildDataSecureB0(parsed.seqNrBuf, sa2, da2, atByte, tpciApciSec2, parsed.payloadOrCiphertext.length);
+  if (isAuthConf) {
+    const aad = BYTE_1_CACHE[parsed.scfByte];
     const decrypted = dataSecureCcmDecrypt(params.key, b0, ctr0, aad, parsed.payloadOrCiphertext, parsed.mac);
     if (!decrypted) {
       return {
@@ -610,9 +714,11 @@ export function decryptSADataPdu(params: DecryptSADataParams): DecryptSADataResu
     plainApdu = decrypted;
   } else {
     // Authentication only: A = SCF | Plain APDU, P = empty
-    const aad = Buffer.concat([Buffer.from([parsed.scfByte]), parsed.payloadOrCiphertext]);
-    const b0 = buildDataSecureB0(parsed.seqNrBuf, sa2, da2, atByte, tpciApciSec2, 0);
-    const verified = dataSecureCcmDecrypt(params.key, b0, ctr0, aad, Buffer.alloc(0), parsed.mac);
+    const payload = parsed.payloadOrCiphertext;
+    const aad = Buffer.alloc(1 + payload.length);
+    aad[0] = parsed.scfByte;
+    payload.copy(aad, 1);
+    const verified = dataSecureCcmDecrypt(params.key, b0, ctr0, aad, EMPTY_BUFFER, parsed.mac);
     if (!verified) {
       return {
         ok: false,
@@ -624,7 +730,8 @@ export function decryptSADataPdu(params: DecryptSADataParams): DecryptSADataResu
         reason: "MAC verification failed",
       };
     }
-    plainApdu = Buffer.from(parsed.payloadOrCiphertext);
+    // Critical: return an independent copy so downstream plainApdu[0] mutation never mutates wire secureAsdu
+    plainApdu = Buffer.from(payload);
   }
 
   // 03_03_07 §5.2.1.4: Verify that the 6 leading bits before APCI are 000000b
@@ -684,22 +791,22 @@ export function buildSASyncReqPdu(params: BuildSASyncReqParams): BuiltSASyncReq 
   const scfByte = encodeScf(scf);
   const seq6 = encodeSeqNr48(params.seqNrLocal);
 
-  const { sa2, da2, atByte, tpciApciSec2 } = resolveB0AndCtr0Inputs(params);
+  const { b0, ctr0, tpciHigh, tpciLow } = fillB0AndCtr0(params, seq6, challenge.length);
   // 03_03_07 §5.3.2: A = SCF | KNX Serial Number, P = Challenge
-  const aad = Buffer.concat([Buffer.from([scfByte]), serialNumber]);
-  const b0 = buildDataSecureB0(seq6, sa2, da2, atByte, tpciApciSec2, challenge.length);
-  const ctr0 = buildDataSecureCtr0(seq6, sa2, da2);
+  const aad = Buffer.alloc(7);
+  aad[0] = scfByte;
+  serialNumber.copy(aad, 1, 0, 6);
 
   const enc = dataSecureCcmEncrypt(params.key, b0, ctr0, aad, challenge);
-  const secureAsdu = Buffer.concat([Buffer.from([scfByte]), seq6, serialNumber, enc.ciphertext, enc.mac]);
-  const tpduBuffer = Buffer.concat([buildDataSecureTpciApci(params.tpciByte), secureAsdu]);
+  const secureAsdu = Buffer.alloc(1 + 6 + 6 + enc.ciphertext.length + DATA_SECURE_MAC_LENGTH);
+  secureAsdu[0] = scfByte;
+  seq6.copy(secureAsdu, 1, 0, 6);
+  serialNumber.copy(secureAsdu, 7, 0, 6);
+  enc.ciphertext.copy(secureAsdu, 13);
+  enc.mac.copy(secureAsdu, 13 + enc.ciphertext.length);
 
   return {
-    scfByte,
-    scf,
-    secureAsdu,
-    tpduBuffer,
-    mac: enc.mac,
+    ...makeBuiltSecurePdu(scfByte, scf, secureAsdu, enc.mac, tpciHigh, tpciLow, true),
     challenge,
     serialNumber,
     seqNrLocal: decodeSeqNr48(seq6),
@@ -731,10 +838,10 @@ export function decryptSASyncReqPdu(params: DecryptSASyncReqParams): DecryptSASy
     return { ok: false, reason: `Expected S_A_SYNC_REQ, got ${SecureAlService[parsed.service]}` };
   }
 
-  const { sa2, da2, atByte, tpciApciSec2 } = resolveB0AndCtr0Inputs(params);
-  const aad = Buffer.concat([Buffer.from([parsed.scfByte]), parsed.serialNumber]);
-  const b0 = buildDataSecureB0(parsed.seqNrLocalBuf, sa2, da2, atByte, tpciApciSec2, parsed.encryptedChallenge.length);
-  const ctr0 = buildDataSecureCtr0(parsed.seqNrLocalBuf, sa2, da2);
+  const { b0, ctr0 } = fillB0AndCtr0(params, parsed.seqNrLocalBuf, parsed.encryptedChallenge.length);
+  const aad = Buffer.alloc(7);
+  aad[0] = parsed.scfByte;
+  parsed.serialNumber.copy(aad, 1, 0, 6);
 
   const challenge = dataSecureCcmDecrypt(params.key, b0, ctr0, aad, parsed.encryptedChallenge, parsed.mac);
   if (!challenge) {
@@ -746,7 +853,7 @@ export function decryptSASyncReqPdu(params: DecryptSASyncReqParams): DecryptSASy
     scf: parsed.scf,
     scfByte: parsed.scfByte,
     seqNrLocal: parsed.seqNrLocal,
-    serialNumber: parsed.serialNumber,
+    serialNumber: Buffer.from(parsed.serialNumber),
     challenge,
   };
 }
@@ -796,30 +903,27 @@ export function buildSASyncResPdu(params: BuildSASyncResParams): BuiltSASyncRes 
     service: SecureAlService.S_A_SYNC_RES,
   };
   const scfByte = encodeScf(scf);
-  const seqRemote6 = encodeSeqNr48(params.seqNrRemote);
-  const seqLocal6 = encodeSeqNr48(params.seqNrLocal);
-  const payload = Buffer.concat([seqRemote6, seqLocal6]);
+  const payload = Buffer.alloc(12);
+  encodeSeqNr48Into(payload, 0, params.seqNrRemote);
+  encodeSeqNr48Into(payload, 6, params.seqNrLocal);
 
-  const { sa2, da2, atByte, tpciApciSec2 } = resolveB0AndCtr0Inputs(params);
+  const { b0, ctr0, tpciHigh, tpciLow } = fillB0AndCtr0(params, random, 12);
   // 03_03_07 §5.3.2: A = SCF, P = SeqNrremote | SeqNrlocal, B0 & Ctr0 use Random (6 bytes)
-  const aad = Buffer.from([scfByte]);
-  const b0 = buildDataSecureB0(random, sa2, da2, atByte, tpciApciSec2, payload.length);
-  const ctr0 = buildDataSecureCtr0(random, sa2, da2);
+  const aad = BYTE_1_CACHE[scfByte];
 
   const enc = dataSecureCcmEncrypt(params.key, b0, ctr0, aad, payload);
-  const secureAsdu = Buffer.concat([aad, challengeXorRandom, enc.ciphertext, enc.mac]);
-  const tpduBuffer = Buffer.concat([buildDataSecureTpciApci(params.tpciByte), secureAsdu]);
+  const secureAsdu = Buffer.alloc(1 + 6 + enc.ciphertext.length + DATA_SECURE_MAC_LENGTH);
+  secureAsdu[0] = scfByte;
+  challengeXorRandom.copy(secureAsdu, 1, 0, 6);
+  enc.ciphertext.copy(secureAsdu, 7);
+  enc.mac.copy(secureAsdu, 7 + enc.ciphertext.length);
 
   return {
-    scfByte,
-    scf,
-    secureAsdu,
-    tpduBuffer,
-    mac: enc.mac,
+    ...makeBuiltSecurePdu(scfByte, scf, secureAsdu, enc.mac, tpciHigh, tpciLow, true),
     random,
     challengeXorRandom,
-    seqNrRemote: decodeSeqNr48(seqRemote6),
-    seqNrLocal: decodeSeqNr48(seqLocal6),
+    seqNrRemote: decodeSeqNr48(payload, 0),
+    seqNrLocal: decodeSeqNr48(payload, 6),
   };
 }
 
@@ -858,10 +962,8 @@ export function decryptSASyncResPdu(params: DecryptSASyncResParams): DecryptSASy
     random[i] = parsed.challengeXorRandom[i] ^ params.challenge[i];
   }
 
-  const { sa2, da2, atByte, tpciApciSec2 } = resolveB0AndCtr0Inputs(params);
-  const aad = Buffer.from([parsed.scfByte]);
-  const b0 = buildDataSecureB0(random, sa2, da2, atByte, tpciApciSec2, parsed.encryptedPayload.length);
-  const ctr0 = buildDataSecureCtr0(random, sa2, da2);
+  const { b0, ctr0 } = fillB0AndCtr0(params, random, parsed.encryptedPayload.length);
+  const aad = BYTE_1_CACHE[parsed.scfByte];
 
   const plaintext = dataSecureCcmDecrypt(params.key, b0, ctr0, aad, parsed.encryptedPayload, parsed.mac);
   if (!plaintext || plaintext.length !== 12) {

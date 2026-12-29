@@ -29,29 +29,58 @@ const SIG_EOCD = 0x06054b50;
 const SIG_ZIP64_EOCD_LOCATOR = 0x07064b50;
 const SIG_ZIP64_EOCD = 0x06064b50;
 
-// Precomputed standard IEEE 802.3 CRC-32 lookup table
-const CRC32_TABLE = new Uint32Array(256);
+// Precomputed slicing-by-8 IEEE 802.3 CRC-32 lookup tables (fallback for Node < 20.15)
+const CRC32_SLICE8 = new Uint32Array(2048);
 for (let i = 0; i < 256; i++) {
   let c = i;
   for (let j = 0; j < 8; j++) {
     c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
   }
-  CRC32_TABLE[i] = c >>> 0;
+  CRC32_SLICE8[i] = c >>> 0;
 }
+for (let k = 1; k < 8; k++) {
+  const prevBase = (k - 1) * 256;
+  const curBase = k * 256;
+  for (let i = 0; i < 256; i++) {
+    const prev = CRC32_SLICE8[prevBase + i];
+    CRC32_SLICE8[curBase + i] = ((prev >>> 8) ^ CRC32_SLICE8[prev & 0xff]) >>> 0;
+  }
+}
+
+const HAS_NATIVE_CRC32 = typeof zlib.crc32 === "function";
+const AES_COUNTER_SCRATCH = Buffer.alloc(65536, 0);
 
 /**
- * Fast table-driven IEEE 802.3 CRC-32 computation.
+ * Fast table-driven IEEE 802.3 CRC-32 computation (uses native C++ SIMD `zlib.crc32` when available,
+ * with a pure-TS slicing-by-8 fallback).
  */
 export function computeCrc32(buf: Buffer, initialCrc: number = 0): number {
+  if (HAS_NATIVE_CRC32) {
+    return zlib.crc32(buf, initialCrc >>> 0) >>> 0;
+  }
   let crc = (initialCrc ^ 0xffffffff) >>> 0;
-  for (let i = 0; i < buf.length; i++) {
-    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  let i = 0;
+  const len = buf.length;
+  while (i + 8 <= len) {
+    const d0 = (crc ^ (buf[i] | (buf[i + 1] << 8) | (buf[i + 2] << 16) | (buf[i + 3] << 24))) >>> 0;
+    const d1 = (buf[i + 4] | (buf[i + 5] << 8) | (buf[i + 6] << 16) | (buf[i + 7] << 24)) >>> 0;
+    crc =
+      (CRC32_SLICE8[7 * 256 + (d0 & 0xff)] ^
+        CRC32_SLICE8[6 * 256 + ((d0 >>> 8) & 0xff)] ^
+        CRC32_SLICE8[5 * 256 + ((d0 >>> 16) & 0xff)] ^
+        CRC32_SLICE8[4 * 256 + (d0 >>> 24)] ^
+        CRC32_SLICE8[3 * 256 + (d1 & 0xff)] ^
+        CRC32_SLICE8[2 * 256 + ((d1 >>> 8) & 0xff)] ^
+        CRC32_SLICE8[1 * 256 + ((d1 >>> 16) & 0xff)] ^
+        CRC32_SLICE8[d1 >>> 24]) >>>
+      0;
+    i += 8;
+  }
+  while (i < len) {
+    crc = (CRC32_SLICE8[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
+    i++;
   }
   return (crc ^ 0xffffffff) >>> 0;
-}
-
-function crc32Byte(crc: number, byte: number): number {
-  return (CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8)) >>> 0;
 }
 
 /**
@@ -77,26 +106,21 @@ function decryptZipCrypto(encrypted: Buffer, password: string | Buffer, entry: Z
   let k1 = 0x23456789;
   let k2 = 0x34567890;
 
-  const updateKeys = (byte: number) => {
-    k0 = crc32Byte(k0, byte);
-    k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
-    k2 = crc32Byte(k2, (k1 >>> 24) & 0xff);
-  };
-
-  const decryptByte = (): number => {
-    const temp = (k2 | 2) & 0xffff;
-    return ((temp * (temp ^ 1)) >>> 8) & 0xff;
-  };
-
   for (let i = 0; i < pwdBytes.length; i++) {
-    updateKeys(pwdBytes[i]);
+    k0 = (CRC32_SLICE8[(k0 ^ pwdBytes[i]) & 0xff] ^ (k0 >>> 8)) >>> 0;
+    k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+    k2 = (CRC32_SLICE8[(k2 ^ ((k1 >>> 24) & 0xff)) & 0xff] ^ (k2 >>> 8)) >>> 0;
   }
 
   // Decrypt 12-byte encryption header
   let lastHeaderByte = 0;
   for (let i = 0; i < 12; i++) {
-    const plain = encrypted[i] ^ decryptByte();
-    updateKeys(plain);
+    const temp = (k2 | 2) & 0xffff;
+    const ks = ((temp * (temp ^ 1)) >>> 8) & 0xff;
+    const plain = encrypted[i] ^ ks;
+    k0 = (CRC32_SLICE8[(k0 ^ plain) & 0xff] ^ (k0 >>> 8)) >>> 0;
+    k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+    k2 = (CRC32_SLICE8[(k2 ^ ((k1 >>> 24) & 0xff)) & 0xff] ^ (k2 >>> 8)) >>> 0;
     lastHeaderByte = plain;
   }
 
@@ -106,10 +130,14 @@ function decryptZipCrypto(encrypted: Buffer, password: string | Buffer, entry: Z
     throw new Error(`Invalid ZIP password for ZipCrypto entry "${entry.fileName}"`);
   }
 
-  const out = Buffer.allocUnsafe(encrypted.length - 12);
+  const out = Buffer.alloc(encrypted.length - 12);
   for (let i = 12; i < encrypted.length; i++) {
-    const plain = encrypted[i] ^ decryptByte();
-    updateKeys(plain);
+    const temp = (k2 | 2) & 0xffff;
+    const ks = ((temp * (temp ^ 1)) >>> 8) & 0xff;
+    const plain = encrypted[i] ^ ks;
+    k0 = (CRC32_SLICE8[(k0 ^ plain) & 0xff] ^ (k0 >>> 8)) >>> 0;
+    k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+    k2 = (CRC32_SLICE8[(k2 ^ ((k1 >>> 24) & 0xff)) & 0xff] ^ (k2 >>> 8)) >>> 0;
     out[i - 12] = plain;
   }
   return out;
@@ -150,21 +178,35 @@ function decryptWinZipAes(encrypted: Buffer, password: string | Buffer, entry: Z
 
   // WinZip AES uses AES-CTR with a 16-byte little-endian block counter starting at 1
   const algo = strength === 1 ? "aes-128-ecb" : strength === 2 ? "aes-192-ecb" : "aes-256-ecb";
-  const plain = Buffer.allocUnsafe(cipherText.length);
-  const counterBlock = Buffer.alloc(16, 0);
+  const len = cipherText.length;
+  const plain = Buffer.alloc(len);
   const ecb = crypto.createCipheriv(algo, encKey, null);
   ecb.setAutoPadding(false);
 
-  let blockCounter = 1n;
-  for (let off = 0; off < cipherText.length; off += 16) {
-    counterBlock.writeBigUInt64LE(blockCounter & 0xffffffffffffffffn, 0);
-    counterBlock.writeBigUInt64LE((blockCounter >> 64n) & 0xffffffffffffffffn, 8);
-    blockCounter += 1n;
-    const keystream = ecb.update(counterBlock);
-    const chunkLen = Math.min(16, cipherText.length - off);
-    for (let j = 0; j < chunkLen; j++) {
+  let lo = 1;
+  let hi = 0;
+  let off = 0;
+  while (off < len) {
+    const remaining = len - off;
+    const chunkBytes = remaining >= 65536 ? 65536 : (remaining + 15) & ~15;
+    for (let b = 0; b < chunkBytes; b += 16) {
+      AES_COUNTER_SCRATCH.writeUInt32LE(lo, b);
+      AES_COUNTER_SCRATCH.writeUInt32LE(hi, b + 4);
+      lo = (lo + 1) >>> 0;
+      if (lo === 0) hi = (hi + 1) >>> 0;
+    }
+    const keystream = ecb.update(
+      chunkBytes === 65536 ? AES_COUNTER_SCRATCH : AES_COUNTER_SCRATCH.subarray(0, chunkBytes),
+    );
+    const copyLen = remaining < chunkBytes ? remaining : chunkBytes;
+    const wordEnd = copyLen & ~3;
+    for (let j = 0; j < wordEnd; j += 4) {
+      plain.writeUInt32LE((cipherText.readUInt32LE(off + j) ^ keystream.readUInt32LE(j)) >>> 0, off + j);
+    }
+    for (let j = wordEnd; j < copyLen; j++) {
       plain[off + j] = cipherText[off + j] ^ keystream[j];
     }
+    off += copyLen;
   }
 
   return plain;
@@ -282,8 +324,11 @@ export class ZipReader {
    * Synchronously reads an entry as a UTF-8 string (stripping UTF-8 BOM if present).
    */
   public readEntryText(fileName: string, password?: string | Buffer): string {
-    const text = this.readEntryBuffer(fileName, password).toString("utf8");
-    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+    const buf = this.readEntryBuffer(fileName, password);
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      return buf.toString("utf8", 3);
+    }
+    return buf.toString("utf8");
   }
 
   /**
@@ -391,11 +436,10 @@ export class ZipReader {
       let localHeaderOffset = buf.readUInt32LE(cursor + 42);
 
       const nameStart = cursor + 46;
-      const encoding = (flags & 0x0800) !== 0 ? "utf8" : "utf8";
-      const fileName = buf
-        .subarray(nameStart, nameStart + nameLen)
-        .toString(encoding)
-        .replace(/\\/g, "/");
+      let fileName = buf.toString("utf8", nameStart, nameStart + nameLen);
+      if (fileName.includes("\\")) {
+        fileName = fileName.replace(/\\/g, "/");
+      }
 
       let aesVersion: number | undefined;
       let aesStrength: number | undefined;

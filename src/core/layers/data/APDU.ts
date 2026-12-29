@@ -4,6 +4,15 @@ import { APCIEnum } from "../../enum/APCIEnum";
 import { APCI } from "../interfaces/APCI";
 import { TPCI, TPCIType } from "../interfaces/TPCI";
 
+const EMPTY_BUFFER = Buffer.alloc(0);
+
+const KNOWN_APCI_TABLE = new Uint8Array(1024);
+for (let i = 0; i < 1024; i++) {
+  if (APCIEnum[i] !== undefined) {
+    KNOWN_APCI_TABLE[i] = 1;
+  }
+}
+
 export class APDU implements ServiceMessage {
   tpci: TPCI;
   apci: APCI;
@@ -13,7 +22,7 @@ export class APDU implements ServiceMessage {
   constructor(
     tpci: TPCI = new TPCI(TPCIType.T_DATA_GROUP_PDU),
     apci: APCI = new APCI(APCIEnum.A_GroupValue_Write_Protocol_Data_Unit),
-    data: Buffer = Buffer.alloc(0),
+    data: Buffer = EMPTY_BUFFER,
     isShort: boolean = false,
   ) {
     this.tpci = tpci;
@@ -27,24 +36,43 @@ export class APDU implements ServiceMessage {
   }
 
   /**
+   * Escribe el APDU directamente en `target` comenzando en `offset` y devuelve los bytes escritos.
+   */
+  writeTo(target: Buffer, offset: number): number {
+    if (this.tpci.dataControlFlag) {
+      target[offset] = this.tpci.getValue();
+      return 1;
+    }
+    const len = this.length;
+    const apciVal = this.apci.value;
+    this.tpci.first2bitsOfAPCI = (apciVal >> 8) & 0x03;
+    target[offset] = this.tpci.getValue();
+    if (len > 0) {
+      const low = apciVal & 0xff;
+      if (this.data.length > 0) {
+        if (this.isShort) {
+          target[offset + 1] = (low & 0xc0) | (this.data[0] & 0x3f);
+        } else {
+          target[offset + 1] = low;
+          this.data.copy(target, offset + 2);
+        }
+      } else {
+        target[offset + 1] = low;
+      }
+    }
+    return 1 + len;
+  }
+
+  /**
    * Devuelve un buffer con TPCI/APCI + data
    */
   toBuffer(): Buffer {
     if (this.tpci.dataControlFlag) {
-      const buffer = Buffer.alloc(1);
-      buffer.writeUint8(this.tpci.getValue(), 0);
-      return buffer;
+      return Buffer.from([this.tpci.getValue()]);
     }
-    const buffer = Buffer.alloc(1 + this.length);
-    const packNumber = this.apci.packNumber();
-    this.tpci.first2bitsOfAPCI = packNumber[0];
-    // TPCI/APCI
-    buffer.writeUInt8(this.tpci.getValue(), 0);
-    if (buffer.length > 1) {
-      buffer.writeUInt8(packNumber[1], 1);
-    }
-    // Data
-    KNXHelper.WriteData(buffer, this.data, 1, this.isShort);
+    const len = this.length;
+    const buffer = Buffer.alloc(1 + len);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -70,23 +98,19 @@ export class APDU implements ServiceMessage {
     // Byte 1 puede contener los 8 bits bajos del APCI en servicios extendidos
     // o solo los 4 bits altos del APCI en servicios optimizados con datos cortos.
 
-    const byte0 = buffer.readUInt8(0);
-    let byte1 = 0;
-    if (buffer.length > 1) {
-      byte1 = buffer.readUInt8(1);
-    }
+    const byte0 = buffer[0];
+    const byte1 = buffer.length > 1 ? buffer[1] : 0;
 
     // ** Se evita usar la mascara 0xfc para que el tpci tenga los dos bits más
     // ** significativos del APCI
-    const tpciValue = byte0;
-    const tpci = new TPCI(tpciValue);
+    const tpci = new TPCI(byte0);
 
     // Parte Alta APCI (2 bits): Byte 0 & 0000 0011
     const apciHigh = byte0 & 0x03;
 
     const fullApciValue = (apciHigh << 8) | byte1;
     const shortApciValue = (apciHigh << 8) | (byte1 & 0xc0);
-    const hasFullApciCommand = APCIEnum[fullApciValue] !== undefined;
+    const hasFullApciCommand = KNOWN_APCI_TABLE[fullApciValue] === 1;
     const apciValue = buffer.length > 2 || hasFullApciCommand ? fullApciValue : shortApciValue;
 
     const apci = new APCI(apciValue);
@@ -106,23 +130,21 @@ export class APDU implements ServiceMessage {
       data = buffer.subarray(2);
       isShort = false;
     } else if (hasFullApciCommand && fullApciValue !== shortApciValue) {
-      data = Buffer.alloc(0);
+      data = EMPTY_BUFFER;
       isShort = false;
-    } else {
+    } else if (buffer.length === 2) {
       // Caso: Datos cortos (<= 6 bits)
       // Ejemplo: Escribir Booleano (ON/OFF) o 3-bit scaling.
       // Los datos están en los últimos 6 bits del byte 1.
       // Máscara: 0011 1111 (0x3F)
-      if (buffer.length === 2) {
-        const shortData = byte1 & 0x3f;
-        // Lo convertimos a Buffer de 1 byte para mantener consistencia
-        data = Buffer.from([shortData]);
-        isShort = true;
-      } else {
-        // Caso raro: Longitud 1 (Solo comando sin datos, ej. Read request)
-        data = Buffer.alloc(0);
-        isShort = false;
-      }
+      const shortBuf = Buffer.alloc(1);
+      shortBuf[0] = byte1 & 0x3f;
+      data = shortBuf;
+      isShort = true;
+    } else {
+      // Caso raro: Longitud 1 (Solo comando sin datos, ej. Read request)
+      data = EMPTY_BUFFER;
+      isShort = false;
     }
 
     return new APDU(tpci, apci, data, isShort);

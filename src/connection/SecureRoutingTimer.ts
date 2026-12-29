@@ -24,10 +24,13 @@ export interface SecureRoutingTimerOptions {
  * and multicast SECURE_WRAPPER / TIMER_NOTIFY encryption & authentication.
  */
 export class SecureRoutingTimer {
+  private static readonly TAG_POOL_SIZE = 1024;
   private backboneKey: Buffer;
   public readonly serialNumber: Buffer;
   public readonly latencyToleranceMs: number;
   public readonly syncLatencyToleranceMs: number;
+  private readonly latencyToleranceBigInt: bigint;
+  private readonly syncLatencyToleranceBigInt: bigint;
   public readonly initialNotifyMaxDelayMs: number;
 
   public readonly minDelayTimeKeeperPeriodicNotifyMs: number = 10000;
@@ -54,6 +57,9 @@ export class SecureRoutingTimer {
   private rememberedOutdatedTag: Buffer | null = null;
   private lastMillisecondSent: bigint = -1n;
   private sameMsCounter: number = 0;
+  private readonly tagPool: Buffer = Buffer.alloc(SecureRoutingTimer.TAG_POOL_SIZE);
+  private tagPoolOffset: number = SecureRoutingTimer.TAG_POOL_SIZE;
+  private lastPeriodicRescheduleAtMs: number = -Infinity;
 
   private readonly onSendTimerNotify?: (frame: Buffer) => void;
   private readonly nowMs: () => number;
@@ -69,6 +75,8 @@ export class SecureRoutingTimer {
     this.latencyToleranceMs = options.latencyToleranceMs ?? 2000;
     const fraction = options.syncLatencyFraction ?? 0.1;
     this.syncLatencyToleranceMs = Math.max(1, Math.round(this.latencyToleranceMs * fraction));
+    this.latencyToleranceBigInt = BigInt(this.latencyToleranceMs);
+    this.syncLatencyToleranceBigInt = BigInt(this.syncLatencyToleranceMs);
     this.initialNotifyMaxDelayMs = options.initialNotifyMaxDelayMs ?? 10000;
 
     // Calculated delay windows per 03_08_09 §2.2.2.3.2.2
@@ -146,6 +154,7 @@ export class SecureRoutingTimer {
       clearTimeout(this.notifyTimer);
       this.notifyTimer = null;
     }
+    this.lastPeriodicRescheduleAtMs = -Infinity;
   }
 
   /**
@@ -162,6 +171,19 @@ export class SecureRoutingTimer {
     }
   }
 
+  private nextRandomTagBytes(sameMsXor: number = 0): Buffer {
+    if (this.tagPoolOffset + 2 > SecureRoutingTimer.TAG_POOL_SIZE) {
+      crypto.randomFillSync(this.tagPool);
+      this.tagPoolOffset = 0;
+    }
+    const tag = this.tagPool.subarray(this.tagPoolOffset, this.tagPoolOffset + 2);
+    this.tagPoolOffset += 2;
+    if (sameMsXor !== 0) {
+      tag.writeUInt16BE((tag.readUInt16BE(0) ^ sameMsXor) & 0xffff, 0);
+    }
+    return tag;
+  }
+
   /**
    * Wraps an outgoing multicast KNXnet/IP frame (e.g. ROUTING_INDICATION) into a SECURE_WRAPPER
    * with SessionID = 0x0000 and triggers event E09.
@@ -172,14 +194,15 @@ export class SecureRoutingTimer {
     if (explicitTag && explicitTag.length === 2) {
       tag = explicitTag;
     } else {
-      tag = crypto.randomBytes(2);
+      let xor = 0;
       if (timerVal === this.lastMillisecondSent) {
         this.sameMsCounter = (this.sameMsCounter + 1) & 0xffff;
-        tag.writeUInt16BE((tag.readUInt16BE(0) ^ this.sameMsCounter) & 0xffff, 0);
+        xor = this.sameMsCounter;
       } else {
         this.lastMillisecondSent = timerVal;
         this.sameMsCounter = 0;
       }
+      tag = this.nextRandomTagBytes(xor);
     }
 
     const wrapped = SecureWrapper.wrap({
@@ -205,17 +228,17 @@ export class SecureRoutingTimer {
    * Returns the decrypted inner KNXnet/IP frame if authentic and within latencyTolerance, or null if discarded.
    */
   public unwrapMulticastFrame(wrapperBuffer: Buffer): Buffer | null {
-    const headerInfo = SecureWrapper.parseHeader(wrapperBuffer);
+    const headerInfo = SecureWrapper.parseHeaderView(wrapperBuffer);
     if (headerInfo.sessionId !== 0x0000) {
       throw new Error(`Invalid multicast SECURE_WRAPPER sessionId: 0x${headerInfo.sessionId.toString(16)}`);
     }
 
     // For multicast, MAC must be verified BEFORE evaluating timer value (03_08_09 §2.2.1.3.3)
-    const unwrapped = SecureWrapper.unwrap(wrapperBuffer, this.backboneKey);
+    const unwrapped = SecureWrapper.unwrapParsed(wrapperBuffer, this.backboneKey, headerInfo);
     const receivedTimer = unwrapped.sequenceNumber;
     const localTimer = this.getTimerValue();
-    const syncTol = BigInt(this.syncLatencyToleranceMs);
-    const latTol = BigInt(this.latencyToleranceMs);
+    const syncTol = this.syncLatencyToleranceBigInt;
+    const latTol = this.latencyToleranceBigInt;
 
     if (receivedTimer > localTimer) {
       // E05: received_timer_value > mc_timer
@@ -263,8 +286,8 @@ export class SecureRoutingTimer {
 
     const receivedTimer = notify.timerValue;
     const localTimer = this.getTimerValue();
-    const syncTol = BigInt(this.syncLatencyToleranceMs);
-    const latTol = BigInt(this.latencyToleranceMs);
+    const syncTol = this.syncLatencyToleranceBigInt;
+    const latTol = this.latencyToleranceBigInt;
 
     if (receivedTimer > localTimer) {
       // E01: received_timer_value > mc_timer -> SCHED_PERIODIC: A1 + A9 + A3
@@ -300,11 +323,12 @@ export class SecureRoutingTimer {
    * Builds a TIMER_NOTIFY (0x0955) frame with the current mc_timer.
    */
   public buildTimerNotifyFrame(serialNumber: Buffer = this.serialNumber, messageTag?: Buffer): Buffer {
-    const tag = messageTag ?? crypto.randomBytes(2);
+    const tag = messageTag ?? this.nextRandomTagBytes();
     return TimerNotify.create(this.getTimerValue(), serialNumber, tag, this.backboneKey).toBuffer();
   }
 
   private onNotifyTimerExpired(): void {
+    this.lastPeriodicRescheduleAtMs = -Infinity;
     // Event E10: notify_timer expired
     const prevState = this._state;
     this._state = SecureRoutingTimerState.SCHED_PERIODIC;
@@ -352,12 +376,18 @@ export class SecureRoutingTimer {
 
   private reschedulePeriodic(): void {
     // Action A3
+    const wallNow = Date.now();
+    if (this.notifyTimer !== null && wallNow - this.lastPeriodicRescheduleAtMs < 500) {
+      return;
+    }
+    this.lastPeriodicRescheduleAtMs = wallNow;
     const delay = this.randomInt(this.minDelayPeriodicNotifyMs, this.maxDelayPeriodicNotifyMs);
     this.scheduleNotifyTimer(delay);
   }
 
   private rememberOutdatedAndScheduleUpdate(serial: Buffer, tag: Buffer): void {
     // Action A4
+    this.lastPeriodicRescheduleAtMs = -Infinity;
     this.rememberedOutdatedSerial = Buffer.from(serial);
     this.rememberedOutdatedTag = Buffer.from(tag);
     const delay = this.randomInt(this.minDelayUpdateNotifyMs, this.maxDelayUpdateNotifyMs);

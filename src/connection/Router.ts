@@ -34,6 +34,8 @@ interface RegisteredLinkEntry {
   onConnected: () => void;
 }
 
+const ZERO_BYTE = Buffer.alloc(1);
+
 export class Router extends EventEmitter {
   public readonly links: Map<string, KNXService> = new Map();
   public readonly addressTable: Map<string, { link: KNXService; key: string }> = new Map();
@@ -268,7 +270,9 @@ export class Router extends EventEmitter {
     // Always record the signature. If a loop occurs, the echoed packet will have
     // the repeat flag set to 0 (since it failed to ACK or was physically echoed),
     // and we will drop it next time.
-    if (this.recentDestinationAddress.size >= this.MAX_SIGNATURES_SIZE) {
+    if (this.recentDestinationAddress.has(destinationAddress)) {
+      this.recentDestinationAddress.delete(destinationAddress);
+    } else if (this.recentDestinationAddress.size >= this.MAX_SIGNATURES_SIZE) {
       const firstKey = this.recentDestinationAddress.keys().next().value;
       if (firstKey !== undefined) this.recentDestinationAddress.delete(firstKey);
     }
@@ -321,16 +325,11 @@ export class Router extends EventEmitter {
       // If target is unknown, knxd broadcasts it to all interfaces
     }
     const isSourceIP = keySource.includes("IP");
+    if (!this.evaluateFilter(dest, isGroup, isSourceIP)) return;
+
     // Flood to all links except source, respecting filters (knxd pattern)
     for (const [key, link] of this.links) {
       if (key === keySource) continue;
-
-      // Avoid looping back to the physical source address if known via another route
-      // if (this.addressTable.get(data.sourceAddress)?.key === keySource) continue;
-
-      // Check if the link should filter this message
-      const shouldSend = this.evaluateFilter(dest, isGroup, isSourceIP);
-      if (!shouldSend) continue;
 
       // Notify upper layers
       this.emit("indication_link", { src: keySource, msg: data });
@@ -391,30 +390,30 @@ export class Router extends EventEmitter {
    * so concurrent sends across links cannot race on the same CEMI instance.
    */
   public async send(cemi: CEMIInstance, replaceIA = false): Promise<void> {
-    const rawBuf =
-      replaceIA && "sourceAddress" in cemi && typeof (cemi as { toBuffer?: () => Buffer }).toBuffer === "function"
-        ? (cemi as { toBuffer: () => Buffer }).toBuffer()
+    const canCloneInstance = replaceIA && "sourceAddress" in cemi;
+    const cemiProto = canCloneInstance ? Object.getPrototypeOf(cemi) : null;
+    const cf2Value =
+      canCloneInstance && "controlField2" in cemi && cemi.controlField2
+        ? cemi.controlField2.toNumber()
         : null;
 
-    const promises = Array.from(this.links.entries()).map(async ([key, link]) => {
+    const promises: Promise<void>[] = [];
+    for (const [key, link] of this.links) {
       let frameToSend: CEMIInstance = cemi;
-      if (replaceIA && "sourceAddress" in cemi) {
-        if (rawBuf) {
-          const cloned = CEMI.fromBuffer(rawBuf);
-          if (cloned && "sourceAddress" in cloned) {
-            cloned.sourceAddress = link.individualAddress;
-            frameToSend = cloned;
-          }
-        } else {
-          cemi.sourceAddress = link.individualAddress;
+      if (canCloneInstance) {
+        const cloned = Object.assign(Object.create(cemiProto), cemi);
+        if (cf2Value !== null) {
+          cloned.controlField2 = new ExtendedControlField(cf2Value);
         }
+        cloned.sourceAddress = link.individualAddress;
+        frameToSend = cloned;
       }
-      try {
-        await link.send(frameToSend);
-      } catch (err: any) {
-        this.logger.debug({ link: key, err: err.message }, "Broadcast failed for link");
-      }
-    });
+      promises.push(
+        link.send(frameToSend).catch((err: any) => {
+          this.logger.debug({ link: key, err: err.message }, "Broadcast failed for link");
+        }),
+      );
+    }
     await Promise.all(promises);
   }
 
@@ -449,10 +448,10 @@ export class Router extends EventEmitter {
       new APDU(
         new TPCI(TPCIType.T_DATA_GROUP_PDU),
         new APCI(APCIEnum.A_GroupValue_Read_Protocol_Data_Unit),
-        Buffer.alloc(1),
+        ZERO_BYTE,
         true,
       ),
-      Buffer.alloc(1),
+      ZERO_BYTE,
     );
 
     const cemi = new CEMI.DataLinkLayerCEMI["L_Data.req"](null, cf1, cf2, "0.0.0", destination, tpdu);
@@ -499,6 +498,7 @@ export class Router extends EventEmitter {
     for (const [sig, time] of this.recentDestinationAddress) {
       // knxd keeps them for 1 second
       if (now - time > 1000) this.recentDestinationAddress.delete(sig);
+      else break;
     }
   }
 

@@ -90,11 +90,214 @@ export function objectSizeToValueTypeCode(objectSize: string): number {
   throw new Error(`Unsupported KNX ComObject ObjectSize: "${objectSize}"`);
 }
 
+const INLINE_SCRIPT_CACHE = new Map<string, vm.Script>();
+const MAX_SCRIPT_CACHE = 2048;
+const CALC_PARAMS_CACHE = new Map<string, unknown>();
+const MAX_PARAMS_CACHE = 1024;
+const VALID_JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+const SANDBOX_BUILTINS: Record<string, unknown> = {
+  Math,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Object,
+  parseInt,
+  parseFloat,
+  isNaN,
+  isFinite,
+};
+const SANDBOX_BUILTIN_KEYS = new Set([...Object.keys(SANDBOX_BUILTINS), "__io"]);
+const SANDBOX_CLEANUP_SCRIPT = new vm.Script(
+  "for (var __k of Object.keys(globalThis)) {" +
+    "if (__k !== '__io' && __k !== 'Math' && __k !== 'Number' && __k !== 'String' && __k !== 'Boolean' && " +
+    "__k !== 'Array' && __k !== 'Object' && __k !== 'parseInt' && __k !== 'parseFloat' && __k !== 'isNaN' && __k !== 'isFinite') {" +
+    "delete globalThis[__k];" +
+    "}" +
+    "}",
+);
+
+function getCachedScript(code: string): vm.Script {
+  let script = INLINE_SCRIPT_CACHE.get(code);
+  if (!script) {
+    if (INLINE_SCRIPT_CACHE.size >= MAX_SCRIPT_CACHE) {
+      INLINE_SCRIPT_CACHE.clear();
+    }
+    script = new vm.Script(code);
+    INLINE_SCRIPT_CACHE.set(code, script);
+  }
+  return script;
+}
+
+function getCachedWrappedInlineScript(
+  code: string,
+  lParams: { aliasName: string }[],
+  rParams: { aliasName: string }[],
+): vm.Script | null {
+  let cacheKey = code;
+  const allAliases: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < lParams.length; i++) {
+    const a = lParams[i].aliasName;
+    if (!VALID_JS_IDENT_RE.test(a) || a === "__io" || a === "__in") return null;
+    if (!seen.has(a)) {
+      seen.add(a);
+      allAliases.push(a);
+      cacheKey += `\0L${a}`;
+    }
+  }
+  const outAliases: string[] = [];
+  const seenOut = new Set<string>();
+  for (let i = 0; i < rParams.length; i++) {
+    const a = rParams[i].aliasName;
+    if (!VALID_JS_IDENT_RE.test(a) || a === "__io" || a === "__in") return null;
+    if (!seen.has(a)) {
+      seen.add(a);
+      allAliases.push(a);
+    }
+    if (!seenOut.has(a)) {
+      seenOut.add(a);
+      outAliases.push(a);
+      cacheKey += `\0R${a}`;
+    }
+  }
+
+  let script = INLINE_SCRIPT_CACHE.get(cacheKey);
+  if (!script) {
+    if (INLINE_SCRIPT_CACHE.size >= MAX_SCRIPT_CACHE) {
+      INLINE_SCRIPT_CACHE.clear();
+    }
+    const decls = allAliases.map((a) => `var ${a} = __in.${a};`).join(" ");
+    const retObj = outAliases.map((a) => `${a}: ${a}`).join(", ");
+    const wrapped = `(function(__in) {\n${decls}\n${code}\nreturn { ${retObj} };\n})(__io)`;
+    script = new vm.Script(wrapped);
+    INLINE_SCRIPT_CACHE.set(cacheKey, script);
+  }
+  return script;
+}
+
 function tryParseNumeric(val: string): number | null {
   const trimmed = val.trim();
   if (trimmed === "") return null;
   const n = Number(trimmed);
   return Number.isFinite(n) ? n : null;
+}
+
+function isPlainDecimalSpan(s: string, start: number, end: number): boolean {
+  if (start >= end) return false;
+  let i = start;
+  if (s.charCodeAt(i) === 45 /* - */) {
+    i++;
+    if (i >= end) return false;
+  }
+  let digitsBefore = 0;
+  while (i < end) {
+    const ch = s.charCodeAt(i);
+    if (ch >= 48 && ch <= 57) {
+      digitsBefore++;
+      i++;
+    } else {
+      break;
+    }
+  }
+  if (digitsBefore === 0) return false;
+  if (i === end) return true;
+  if (s.charCodeAt(i) !== 46 /* . */) return false;
+  i++;
+  let digitsAfter = 0;
+  while (i < end) {
+    const ch = s.charCodeAt(i);
+    if (ch >= 48 && ch <= 57) {
+      digitsAfter++;
+      i++;
+    } else {
+      return false;
+    }
+  }
+  return digitsAfter > 0;
+}
+
+function evalWhenClause(
+  test: string,
+  cStart: number,
+  cEnd: number,
+  rawTrimmed: string,
+  numVal: number | null,
+): boolean {
+  const c0 = test.charCodeAt(cStart);
+  // Relational operators: !=, <=, >=, <, >, =
+  let opLen = 0;
+  let opCode = 0; // 1: !=, 2: <=, 3: >=, 4: <, 5: >, 6: =
+  if (c0 === 33 /* ! */ && cStart + 1 < cEnd && test.charCodeAt(cStart + 1) === 61 /* = */) {
+    opLen = 2;
+    opCode = 1;
+  } else if (c0 === 60 /* < */) {
+    if (cStart + 1 < cEnd && test.charCodeAt(cStart + 1) === 61 /* = */) {
+      opLen = 2;
+      opCode = 2;
+    } else {
+      opLen = 1;
+      opCode = 4;
+    }
+  } else if (c0 === 62 /* > */) {
+    if (cStart + 1 < cEnd && test.charCodeAt(cStart + 1) === 61 /* = */) {
+      opLen = 2;
+      opCode = 3;
+    } else {
+      opLen = 1;
+      opCode = 5;
+    }
+  } else if (c0 === 61 /* = */) {
+    opLen = 1;
+    opCode = 6;
+  }
+
+  if (opCode !== 0 && cStart + opLen < cEnd) {
+    const rhsRaw = test.slice(cStart + opLen, cEnd).trim();
+    if (rhsRaw.length > 0) {
+      const rhsNum = Number(rhsRaw);
+      if (numVal !== null && Number.isFinite(rhsNum)) {
+        switch (opCode) {
+          case 1:
+            return numVal !== rhsNum;
+          case 2:
+            return numVal <= rhsNum;
+          case 3:
+            return numVal >= rhsNum;
+          case 4:
+            return numVal < rhsNum;
+          case 5:
+            return numVal > rhsNum;
+          case 6:
+            return numVal === rhsNum;
+        }
+      }
+      if (opCode === 1) return rawTrimmed !== rhsRaw;
+      if (opCode === 6) return rawTrimmed === rhsRaw;
+      return false;
+    }
+  }
+
+  // Range: lo..hi
+  const dots = test.indexOf("..", cStart);
+  if (dots !== -1 && dots < cEnd) {
+    if (isPlainDecimalSpan(test, cStart, dots) && isPlainDecimalSpan(test, dots + 2, cEnd)) {
+      if (numVal !== null) {
+        const lo = Number(test.slice(cStart, dots));
+        const hi = Number(test.slice(dots + 2, cEnd));
+        return numVal >= lo && numVal <= hi;
+      }
+      return false;
+    }
+  }
+
+  const clause = cStart === 0 && cEnd === test.length ? test : test.slice(cStart, cEnd);
+  const rhsNum = Number(clause);
+  if (numVal !== null && Number.isFinite(rhsNum)) {
+    return numVal === rhsNum;
+  }
+  return rawTrimmed === clause;
 }
 
 /**
@@ -105,56 +308,43 @@ function tryParseNumeric(val: string): number | null {
  * - Relational operators (`"!=0"`, `"<10"`, `"<=2"`, `">0"`, `">=1"`, `"=3"`)
  * - Inclusive numeric ranges (`"1..5"`, `"0 3..6"`)
  */
-export function matchesWhenTest(rawValue: string, test: string | undefined): boolean {
-  if (test === undefined || test.trim() === "") return false;
+export function matchesWhenTest(
+  rawValue: string,
+  test: string | undefined,
+  preParsedNumVal?: number | null,
+): boolean {
+  if (test === undefined) return false;
   const trimmedTest = test.trim();
-  const numVal = tryParseNumeric(rawValue);
+  const len = trimmedTest.length;
+  if (len === 0) return false;
 
-  const evalSingle = (clause: string): boolean => {
-    const relMatch = /^(!=|<=|>=|<|>|=)(.+)$/.exec(clause);
-    if (relMatch) {
-      const op = relMatch[1];
-      const rhsRaw = relMatch[2].trim();
-      const rhsNum = tryParseNumeric(rhsRaw);
-      if (numVal !== null && rhsNum !== null) {
-        switch (op) {
-          case "!=":
-            return numVal !== rhsNum;
-          case "=":
-            return numVal === rhsNum;
-          case "<":
-            return numVal < rhsNum;
-          case "<=":
-            return numVal <= rhsNum;
-          case ">":
-            return numVal > rhsNum;
-          case ">=":
-            return numVal >= rhsNum;
-        }
-      }
-      if (op === "!=") return rawValue.trim() !== rhsRaw;
-      if (op === "=") return rawValue.trim() === rhsRaw;
-      return false;
-    }
+  const numVal = preParsedNumVal !== undefined ? preParsedNumVal : tryParseNumeric(rawValue);
+  const rawTrimmed = rawValue.trim();
 
-    const rangeMatch = /^(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)$/.exec(clause);
-    if (rangeMatch && numVal !== null) {
-      const lo = Number(rangeMatch[1]);
-      const hi = Number(rangeMatch[2]);
-      return numVal >= lo && numVal <= hi;
-    }
-
-    const rhsNum = tryParseNumeric(clause);
-    if (numVal !== null && rhsNum !== null) {
+  // Fast path: single integer literal without whitespace, operators, or ranges
+  const c0 = trimmedTest.charCodeAt(0);
+  if (
+    numVal !== null &&
+    ((c0 >= 48 && c0 <= 57) || c0 === 45) &&
+    trimmedTest.indexOf(" ") === -1 &&
+    trimmedTest.indexOf("\t") === -1 &&
+    trimmedTest.indexOf("..") === -1
+  ) {
+    const rhsNum = Number(trimmedTest);
+    if (Number.isFinite(rhsNum)) {
       return numVal === rhsNum;
     }
-    return rawValue.trim() === clause;
-  };
+  }
 
   // Space-separated clauses are OR-ed per KNX XML schema (Condition_t)
-  const clauses = trimmedTest.split(/\s+/).filter(Boolean);
-  for (const clause of clauses) {
-    if (evalSingle(clause)) return true;
+  let pos = 0;
+  while (pos < len) {
+    while (pos < len && trimmedTest.charCodeAt(pos) <= 32) pos++;
+    if (pos >= len) break;
+    let cEnd = pos + 1;
+    while (cEnd < len && trimmedTest.charCodeAt(cEnd) > 32) cEnd++;
+    if (evalWhenClause(trimmedTest, pos, cEnd, rawTrimmed, numVal)) return true;
+    pos = cEnd + 1;
   }
   return false;
 }
@@ -164,8 +354,64 @@ function normalizeUserParamValue(val: string | number | boolean): string {
   return String(val);
 }
 
+function parseGaFast(s: string): number {
+  const len = s.length;
+  if (len < 3 || len > 11) return -1;
+  let i = 0;
+  let a = 0;
+  let aDigits = 0;
+  while (i < len) {
+    const c = s.charCodeAt(i);
+    if (c === 47 /* / */) break;
+    if (c < 48 || c > 57) return -1;
+    a = a * 10 + (c - 48);
+    aDigits++;
+    i++;
+  }
+  if (aDigits === 0 || aDigits > 2 || i >= len) return -1;
+  i++; // skip '/'
+  let b = 0;
+  let bDigits = 0;
+  while (i < len) {
+    const c = s.charCodeAt(i);
+    if (c === 47 /* / */) break;
+    if (c < 48 || c > 57) return -1;
+    b = b * 10 + (c - 48);
+    bDigits++;
+    i++;
+  }
+  if (bDigits === 0) return -1;
+  if (i === len) {
+    // 2-level group address (preserving GetAddress_ semantics: main 0..15, sub 0..2047)
+    if (bDigits > 4 || a > 15 || b > 2047) return -1;
+    return ((a << 11) | b) & 0xffff;
+  }
+  // 3-level group address
+  if (bDigits > 1 || a > 31 || b > 7) return -1;
+  i++; // skip '/'
+  let cVal = 0;
+  let cDigits = 0;
+  while (i < len) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return -1;
+    cVal = cVal * 10 + (c - 48);
+    cDigits++;
+    i++;
+  }
+  if (cDigits === 0 || cDigits > 3 || cVal > 255) return -1;
+  return ((a << 11) | (b << 8) | cVal) & 0xffff;
+}
+
+function formatGaInt(intVal: number): string {
+  return `${(intVal >>> 11) & 0x1f}/${(intVal >>> 8) & 0x07}/${intVal & 0xff}`;
+}
+
 function normalizeGroupAddress(ga: string): string {
   const trimmed = ga.trim();
+  const fastInt = parseGaFast(trimmed);
+  if (fastInt !== -1) {
+    return formatGaInt(fastInt);
+  }
   if (!KNXHelper.isValidGroupAddress(trimmed)) {
     throw new Error(`Invalid KNX Group Address: "${ga}"`);
   }
@@ -274,17 +520,26 @@ export class DynamicEvaluator {
 
     // Helper to apply user overrides against currently known parameters/refs
     const rawOverrides = config.parameters ?? {};
+    const rawOverrideEntries = Object.entries(rawOverrides);
+    const overrideByKey = new Map<string, { rawKey: string; strVal: string; order: number }>();
+    for (let i = 0; i < rawOverrideEntries.length; i++) {
+      const [rawKey, rawVal] = rawOverrideEntries[i];
+      overrideByKey.set(rawKey, {
+        rawKey,
+        strVal: normalizeUserParamValue(rawVal),
+        order: i,
+      });
+    }
     const matchedOverrideKeys = new Set<string>();
     const etsIdToInternalId = new Map<string, string>();
     const internalIdToEtsId = new Map<string, string>();
 
-    const applyUserOverrides = () => {
-      for (const [key, rawVal] of Object.entries(rawOverrides)) {
+    const applyInitialUserOverrides = () => {
+      for (let i = 0; i < rawOverrideEntries.length; i++) {
+        const [key, rawVal] = rawOverrideEntries[i];
         const strVal = normalizeUserParamValue(rawVal);
-        const mappedKey = etsIdToInternalId.get(key) ?? key;
 
-        // Match ParameterRef ID (direct or via ETS module-instance alias)
-        const directRef = allParameterRefs.get(mappedKey);
+        const directRef = allParameterRefs.get(key);
         if (directRef) {
           parameterRefValues.set(directRef.id, strVal);
           parameterValues.set(directRef.refId, strVal);
@@ -295,8 +550,7 @@ export class DynamicEvaluator {
           continue;
         }
 
-        // Match Parameter ID
-        const directParam = allParameters.get(mappedKey);
+        const directParam = allParameters.get(key);
         if (directParam) {
           parameterValues.set(directParam.id, strVal);
           userOverriddenParamIds.add(directParam.id);
@@ -309,7 +563,6 @@ export class DynamicEvaluator {
           continue;
         }
 
-        // Match Parameter Name
         const namedParams = paramsByName.get(key);
         if (namedParams && namedParams.length > 0) {
           for (const p of namedParams) {
@@ -326,7 +579,7 @@ export class DynamicEvaluator {
       }
     };
 
-    applyUserOverrides();
+    applyInitialUserOverrides();
 
     // 2. Module instantiation cache (for apps with <ModuleDef>, e.g. Zennio CX 1.2, Flat, DALI)
     const allocatorCursors = new Map<string, number>();
@@ -460,9 +713,15 @@ export class DynamicEvaluator {
       const argValuesById = new Map<string, number>();
       const argValuesByName = new Map<string, number>();
       const etsArgs: EvaluatedModuleInstanceInfo["arguments"] = [];
+      const numericArgsByRefId =
+        modNode.numericArgs.length > 4
+          ? new Map(modNode.numericArgs.map((na) => [na.refId, na]))
+          : null;
 
       for (const argDef of modDef.arguments) {
-        const provided = modNode.numericArgs.find((na) => na.refId === argDef.id);
+        const provided = numericArgsByRefId
+          ? numericArgsByRefId.get(argDef.id)
+          : modNode.numericArgs.find((na) => na.refId === argDef.id);
         let resolvedVal = argDef.baseValue ?? 0;
         let etsArgVal = String(resolvedVal);
         if (provided) {
@@ -491,6 +750,14 @@ export class DynamicEvaluator {
       });
 
       // Instantiate Parameters
+      const moduleOverrideMatches: { kind: "param" | "ref"; id: string; refId: string; rawKey: string; strVal: string; order: number }[] = [];
+      const checkOverride = (key: string, kind: "param" | "ref", id: string, refId: string) => {
+        const hit = overrideByKey.get(key);
+        if (hit) {
+          moduleOverrideMatches.push({ kind, id, refId, rawKey: hit.rawKey, strVal: hit.strVal, order: hit.order });
+        }
+      };
+
       for (const p of modDef.parameters.values()) {
         const newId = `${instanceKey}_${p.id}`;
         const etsShort = `${etsInstanceId}_${makeEtsLocalSuffix(p.id)}`;
@@ -517,6 +784,13 @@ export class DynamicEvaluator {
         allParameters.set(newId, cloned);
         parameterValues.set(newId, cloned.defaultValue);
         indexParamByName(cloned);
+
+        if (overrideByKey.size > 0) {
+          checkOverride(newId, "param", newId, newId);
+          checkOverride(etsFull, "param", newId, newId);
+          checkOverride(etsShort, "param", newId, newId);
+          checkOverride(cloned.name, "param", newId, newId);
+        }
       }
 
       // Instantiate ParameterRefs
@@ -540,6 +814,12 @@ export class DynamicEvaluator {
         indexRef(cloned);
         const baseParam = allParameters.get(newRefId);
         parameterRefValues.set(newId, cloned.value ?? baseParam?.defaultValue ?? "");
+
+        if (overrideByKey.size > 0) {
+          checkOverride(newId, "ref", newId, newRefId);
+          checkOverride(etsFull, "ref", newId, newRefId);
+          checkOverride(etsShort, "ref", newId, newRefId);
+        }
       }
 
       // Instantiate ComObjects
@@ -602,8 +882,30 @@ export class DynamicEvaluator {
         });
       }
 
-      // Re-apply user overrides in case any target newly instantiated module parameter names
-      applyUserOverrides();
+      // Apply any matching user overrides in O(1) for newly instantiated module parameters/refs
+      if (moduleOverrideMatches.length > 0) {
+        if (moduleOverrideMatches.length > 1) {
+          moduleOverrideMatches.sort((a, b) => a.order - b.order);
+        }
+        for (const m of moduleOverrideMatches) {
+          matchedOverrideKeys.add(m.rawKey);
+          if (m.kind === "ref") {
+            parameterRefValues.set(m.id, m.strVal);
+            parameterValues.set(m.refId, m.strVal);
+            userOverriddenRefIds.add(m.id);
+            userOverriddenParamIds.add(m.refId);
+            modifiedParameterIds.add(m.refId);
+          } else {
+            parameterValues.set(m.id, m.strVal);
+            userOverriddenParamIds.add(m.id);
+            modifiedParameterIds.add(m.id);
+            for (const rId of refsByParamId.get(m.id) ?? []) {
+              parameterRefValues.set(rId, m.strVal);
+              userOverriddenRefIds.add(rId);
+            }
+          }
+        }
+      }
 
       const expandedTree = cloneDynamicWithRemap(modDef.dynamic, instanceKey, modDef, argValuesByName);
       expandedModules.set(instanceKey, expandedTree);
@@ -625,6 +927,15 @@ export class DynamicEvaluator {
     let activeParameterRefIds = new Set<string>();
     let activeParameterIds = new Set<string>();
     let activeComObjectRefIds: string[] = [];
+
+    const calcState = {
+      inlineSandbox: null as Record<string, unknown> | null,
+      inlineContext: null as vm.Context | null,
+      perCalcLastInputs: new Map<
+        KnxParameterCalculationDef,
+        { values: Map<string, string>; activeRefs: Set<string> }
+      >(),
+    };
 
     const maxPasses = 6;
     for (let pass = 0; pass < maxPasses; pass++) {
@@ -679,9 +990,10 @@ export class DynamicEvaluator {
             }
             case "Choose": {
               const testVal = getRefValue(node.paramRefId);
+              const testNum = tryParseNumeric(testVal);
               let matchedAny = false;
               for (const w of node.whens) {
-                if (!w.isDefault && matchesWhenTest(testVal, w.test)) {
+                if (!w.isDefault && matchesWhenTest(testVal, w.test, testNum)) {
                   matchedAny = true;
                   walk(w.children, repeatPrefix, etsRepeatTrail);
                 }
@@ -738,6 +1050,8 @@ export class DynamicEvaluator {
           userOverriddenParamIds,
           modifiedParameterIds,
           warnings,
+          pass,
+          calcState,
         );
         if (calcChanged) stateChanged = true;
       }
@@ -819,11 +1133,35 @@ export class DynamicEvaluator {
 
     // Apply user groupLinks (resolving ETS module-instance ComObjectRef aliases automatically)
     const groupLinks = config.groupLinks ?? {};
-    for (const [key, spec] of Object.entries(groupLinks)) {
-      const mappedKey = etsIdToInternalId.get(key) ?? key;
-      const target = this.findComObjectForLink(mappedKey, activeComObjects, allComObjects, allComObjectRefs, warnings);
-      if (!target) continue;
-      this.applyGroupLink(target, spec);
+    const groupLinkEntries = Object.entries(groupLinks);
+    if (groupLinkEntries.length > 0) {
+      const activeByKey = new Map<string, ResolvedComObject>();
+      for (const co of activeComObjects.values()) {
+        if (!activeByKey.has(co.name)) activeByKey.set(co.name, co);
+        if (!activeByKey.has(co.comObjectId)) activeByKey.set(co.comObjectId, co);
+        if (!activeByKey.has(co.comObjectRefId)) activeByKey.set(co.comObjectRefId, co);
+      }
+      const allCoByNameOrId = new Map<string, KnxComObjectDef>();
+      for (const co of allComObjects.values()) {
+        if (!allCoByNameOrId.has(co.name)) allCoByNameOrId.set(co.name, co);
+        if (!allCoByNameOrId.has(co.id)) allCoByNameOrId.set(co.id, co);
+      }
+
+      for (let i = 0; i < groupLinkEntries.length; i++) {
+        const [key, spec] = groupLinkEntries[i];
+        const mappedKey = etsIdToInternalId.get(key) ?? key;
+        const target = this.findComObjectForLink(
+          mappedKey,
+          activeComObjects,
+          allComObjects,
+          allComObjectRefs,
+          warnings,
+          activeByKey,
+          allCoByNameOrId,
+        );
+        if (!target) continue;
+        this.applyGroupLink(target, spec);
+      }
     }
 
     return {
@@ -854,10 +1192,13 @@ export class DynamicEvaluator {
     allComObjects: Map<string, KnxComObjectDef>,
     allComObjectRefs: Map<string, KnxComObjectRefDef>,
     warnings: string[],
+    activeByKey?: Map<string, ResolvedComObject>,
+    allCoByNameOrId?: Map<string, KnxComObjectDef>,
   ): ResolvedComObject | undefined {
     // 1. Direct numeric ComObject Number
-    if (/^\d+$/.test(key.trim())) {
-      const num = parseInt(key.trim(), 10);
+    const trimmed = key.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const num = parseInt(trimmed, 10);
       const active = activeComObjects.get(num);
       if (active) return active;
 
@@ -889,6 +1230,11 @@ export class DynamicEvaluator {
             groupAddresses: [],
           };
           activeComObjects.set(num, created);
+          if (activeByKey) {
+            if (!activeByKey.has(created.name)) activeByKey.set(created.name, created);
+            if (!activeByKey.has(created.comObjectId)) activeByKey.set(created.comObjectId, created);
+            if (!activeByKey.has(created.comObjectRefId)) activeByKey.set(created.comObjectRefId, created);
+          }
           return created;
         }
       }
@@ -897,9 +1243,14 @@ export class DynamicEvaluator {
     }
 
     // 2. Match active ComObjects by Name, ComObjectId, or ComObjectRefId
-    for (const co of activeComObjects.values()) {
-      if (co.name === key || co.comObjectId === key || co.comObjectRefId === key) {
-        return co;
+    if (activeByKey) {
+      const directActive = activeByKey.get(key);
+      if (directActive) return directActive;
+    } else {
+      for (const co of activeComObjects.values()) {
+        if (co.name === key || co.comObjectId === key || co.comObjectRefId === key) {
+          return co;
+        }
       }
     }
 
@@ -914,18 +1265,35 @@ export class DynamicEvaluator {
           allComObjects,
           allComObjectRefs,
           warnings,
+          activeByKey,
+          allCoByNameOrId,
         );
       }
     }
-    for (const co of allComObjects.values()) {
-      if (co.name === key || co.id === key) {
+    if (allCoByNameOrId) {
+      const co = allCoByNameOrId.get(key);
+      if (co) {
         return this.findComObjectForLink(
           String(co.number),
           activeComObjects,
           allComObjects,
           allComObjectRefs,
           warnings,
+          activeByKey,
+          allCoByNameOrId,
         );
+      }
+    } else {
+      for (const co of allComObjects.values()) {
+        if (co.name === key || co.id === key) {
+          return this.findComObjectForLink(
+            String(co.number),
+            activeComObjects,
+            allComObjects,
+            allComObjectRefs,
+            warnings,
+          );
+        }
       }
     }
 
@@ -988,27 +1356,31 @@ export class DynamicEvaluator {
     userOverriddenParamIds: Set<string>,
     modifiedParameterIds: Set<string>,
     warnings: string[],
+    pass: number,
+    calcState: {
+      inlineSandbox: Record<string, unknown> | null;
+      inlineContext: vm.Context | null;
+      perCalcLastInputs: Map<
+        KnxParameterCalculationDef,
+        { values: Map<string, string>; activeRefs: Set<string> }
+      >;
+    },
   ): boolean {
     let anyChanged = false;
 
     // Pre-compile shared app <Script> into a sandbox if any calculation uses LRTransformationFunc
     let scriptContext: vm.Context | null = null;
-    const needsAppScript = calculations.some((c) => Boolean(c.lrTransformationFunc));
+    let needsAppScript = false;
+    for (let i = 0; i < calculations.length; i++) {
+      if (calculations[i].lrTransformationFunc) {
+        needsAppScript = true;
+        break;
+      }
+    }
     if (needsAppScript && app.script) {
       try {
-        scriptContext = vm.createContext({
-          Math,
-          Number,
-          String,
-          Boolean,
-          Array,
-          Object,
-          parseInt,
-          parseFloat,
-          isNaN,
-          isFinite,
-        });
-        vm.runInContext(app.script, scriptContext, { timeout: 300 });
+        scriptContext = vm.createContext({ ...SANDBOX_BUILTINS });
+        getCachedScript(app.script).runInContext(scriptContext, { timeout: 300 });
       } catch (err: any) {
         warnings.push(`Failed to initialize application <Script>: ${err?.message ?? err}`);
         scriptContext = null;
@@ -1027,14 +1399,54 @@ export class DynamicEvaluator {
       if (calc.rParameters.length === 0) continue;
 
       // Only run calculation if at least one LParameter is active or modified (or if no LParameters exist)
-      const shouldRun =
-        calc.lParameters.length === 0 ||
-        calc.lParameters.some((lp) => {
-          if (activeParameterRefIds.has(lp.refId)) return true;
-          const ref = allParameterRefs.get(lp.refId);
-          return ref ? modifiedParameterIds.has(ref.refId) : false;
-        });
-      if (!shouldRun) continue;
+      const hasLParams = calc.lParameters.length > 0;
+      const lastState = calcState.perCalcLastInputs.get(calc);
+      let shouldRun = !hasLParams;
+      let dirtyOrNewlyActive = pass === 0 || !hasLParams || lastState === undefined;
+
+      if (hasLParams) {
+        for (let i = 0; i < calc.lParameters.length; i++) {
+          const lpRefId = calc.lParameters[i].refId;
+          const isActive = activeParameterRefIds.has(lpRefId);
+          if (isActive) {
+            shouldRun = true;
+            if (lastState && !lastState.activeRefs.has(lpRefId)) {
+              dirtyOrNewlyActive = true;
+            }
+          } else {
+            const ref = allParameterRefs.get(lpRefId);
+            if (ref && modifiedParameterIds.has(ref.refId)) {
+              shouldRun = true;
+            }
+          }
+          if (!dirtyOrNewlyActive && lastState) {
+            const curVal = parameterRefValues.get(lpRefId) ?? "";
+            if (curVal !== lastState.values.get(lpRefId)) {
+              dirtyOrNewlyActive = true;
+            }
+          }
+        }
+      }
+      if (!shouldRun || !dirtyOrNewlyActive) continue;
+
+      // Snapshot THIS calculation's input values & active LParameters right before execution
+      if (hasLParams) {
+        let rec = lastState;
+        if (!rec) {
+          rec = { values: new Map<string, string>(), activeRefs: new Set<string>() };
+          calcState.perCalcLastInputs.set(calc, rec);
+        } else {
+          rec.values.clear();
+          rec.activeRefs.clear();
+        }
+        for (let i = 0; i < calc.lParameters.length; i++) {
+          const lpRefId = calc.lParameters[i].refId;
+          rec.values.set(lpRefId, parameterRefValues.get(lpRefId) ?? "");
+          if (activeParameterRefIds.has(lpRefId)) {
+            rec.activeRefs.add(lpRefId);
+          }
+        }
+      }
 
       try {
         if (calc.lrTransformationFunc && scriptContext) {
@@ -1050,10 +1462,23 @@ export class DynamicEvaluator {
           }
           let paramsArg: unknown = {};
           if (calc.lrTransformationParameters) {
-            try {
-              paramsArg = vm.runInContext(`(${calc.lrTransformationParameters})`, scriptContext, { timeout: 50 });
-            } catch {
-              paramsArg = {};
+            const rawParams = calc.lrTransformationParameters;
+            if (CALC_PARAMS_CACHE.has(rawParams)) {
+              paramsArg = CALC_PARAMS_CACHE.get(rawParams);
+            } else {
+              let parsedParams: unknown = {};
+              try {
+                parsedParams = JSON.parse(rawParams);
+              } catch {
+                try {
+                  parsedParams = vm.runInContext(`(${rawParams})`, scriptContext, { timeout: 50 });
+                } catch {
+                  parsedParams = {};
+                }
+              }
+              if (CALC_PARAMS_CACHE.size >= MAX_PARAMS_CACHE) CALC_PARAMS_CACHE.clear();
+              CALC_PARAMS_CACHE.set(rawParams, parsedParams);
+              paramsArg = parsedParams;
             }
           }
           const fn = (scriptContext as any)[calc.lrTransformationFunc];
@@ -1077,44 +1502,87 @@ export class DynamicEvaluator {
             }
           }
         } else if (calc.lrTransformation) {
-          const sandbox: Record<string, unknown> = {
-            Math,
-            Number,
-            String,
-            Boolean,
-            Array,
-            Object,
-            parseInt,
-            parseFloat,
-            isNaN,
-            isFinite,
-          };
-          for (const lp of calc.lParameters) {
-            const raw = parameterRefValues.get(lp.refId) ?? "";
-            sandbox[lp.aliasName] = coerceForJs(raw, getParamType(lp.refId));
-          }
-          for (const rp of calc.rParameters) {
-            if (!(rp.aliasName in sandbox)) {
-              const raw = parameterRefValues.get(rp.refId) ?? "";
-              sandbox[rp.aliasName] = coerceForJs(raw, getParamType(rp.refId));
-            }
-          }
-          const ctx = vm.createContext(sandbox);
-          vm.runInContext(calc.lrTransformation, ctx, { timeout: 200 });
+          const code = calc.lrTransformation;
+          const wrappedScript = getCachedWrappedInlineScript(code, calc.lParameters, calc.rParameters);
 
-          for (const rp of calc.rParameters) {
-            const targetRef = allParameterRefs.get(rp.refId);
-            if (userOverriddenRefIds.has(rp.refId) || (targetRef && userOverriddenParamIds.has(targetRef.refId))) {
-              continue;
+          if (wrappedScript) {
+            if (!calcState.inlineSandbox || !calcState.inlineContext) {
+              calcState.inlineSandbox = { ...SANDBOX_BUILTINS, __io: undefined };
+              calcState.inlineContext = vm.createContext(calcState.inlineSandbox);
             }
-            const nextStr = formatFromJs(sandbox[rp.aliasName], getParamType(rp.refId));
-            if (parameterRefValues.get(rp.refId) !== nextStr) {
-              parameterRefValues.set(rp.refId, nextStr);
-              if (targetRef) {
-                parameterValues.set(targetRef.refId, nextStr);
-                modifiedParameterIds.add(targetRef.refId);
+            const sandbox = calcState.inlineSandbox;
+            const ctx = calcState.inlineContext;
+            const io: Record<string, unknown> = {};
+            for (const lp of calc.lParameters) {
+              const raw = parameterRefValues.get(lp.refId) ?? "";
+              io[lp.aliasName] = coerceForJs(raw, getParamType(lp.refId));
+            }
+            for (const rp of calc.rParameters) {
+              if (!(rp.aliasName in io)) {
+                const raw = parameterRefValues.get(rp.refId) ?? "";
+                io[rp.aliasName] = coerceForJs(raw, getParamType(rp.refId));
               }
-              anyChanged = true;
+            }
+            sandbox.__io = io;
+            try {
+              const outObj = wrappedScript.runInContext(ctx, { timeout: 200 }) as Record<string, unknown>;
+              for (const rp of calc.rParameters) {
+                const targetRef = allParameterRefs.get(rp.refId);
+                if (userOverriddenRefIds.has(rp.refId) || (targetRef && userOverriddenParamIds.has(targetRef.refId))) {
+                  continue;
+                }
+                const nextStr = formatFromJs(outObj[rp.aliasName], getParamType(rp.refId));
+                if (parameterRefValues.get(rp.refId) !== nextStr) {
+                  parameterRefValues.set(rp.refId, nextStr);
+                  if (targetRef) {
+                    parameterValues.set(targetRef.refId, nextStr);
+                    modifiedParameterIds.add(targetRef.refId);
+                  }
+                  anyChanged = true;
+                }
+              }
+            } finally {
+              sandbox.__io = undefined;
+              const keys = Object.keys(sandbox);
+              if (keys.length > SANDBOX_BUILTIN_KEYS.size) {
+                SANDBOX_CLEANUP_SCRIPT.runInContext(ctx);
+                for (let kIdx = 0; kIdx < keys.length; kIdx++) {
+                  const k = keys[kIdx];
+                  if (!SANDBOX_BUILTIN_KEYS.has(k)) {
+                    delete sandbox[k];
+                  }
+                }
+              }
+            }
+          } else {
+            // Fallback for unusual non-identifier alias names: isolated per-calc context with cached script
+            const sandbox: Record<string, unknown> = { ...SANDBOX_BUILTINS };
+            for (const lp of calc.lParameters) {
+              const raw = parameterRefValues.get(lp.refId) ?? "";
+              sandbox[lp.aliasName] = coerceForJs(raw, getParamType(lp.refId));
+            }
+            for (const rp of calc.rParameters) {
+              if (!(rp.aliasName in sandbox)) {
+                const raw = parameterRefValues.get(rp.refId) ?? "";
+                sandbox[rp.aliasName] = coerceForJs(raw, getParamType(rp.refId));
+              }
+            }
+            const ctx = vm.createContext(sandbox);
+            getCachedScript(code).runInContext(ctx, { timeout: 200 });
+            for (const rp of calc.rParameters) {
+              const targetRef = allParameterRefs.get(rp.refId);
+              if (userOverriddenRefIds.has(rp.refId) || (targetRef && userOverriddenParamIds.has(targetRef.refId))) {
+                continue;
+              }
+              const nextStr = formatFromJs(sandbox[rp.aliasName], getParamType(rp.refId));
+              if (parameterRefValues.get(rp.refId) !== nextStr) {
+                parameterRefValues.set(rp.refId, nextStr);
+                if (targetRef) {
+                  parameterValues.set(targetRef.refId, nextStr);
+                  modifiedParameterIds.add(targetRef.refId);
+                }
+                anyChanged = true;
+              }
             }
           }
         }

@@ -4,7 +4,8 @@ import { AddressType, ExtendedFrameFormat } from "./enum/EnumControlFieldExtende
  * Clase para manejar el Extended Control Field (CTRLE) en un L_Data_Extended Frame TP1
  */
 export class ExtendedControlField {
-  private buffer: Buffer;
+  private _value: number;
+  private _buffer: Buffer | null = null;
 
   /**
    * Constructor de la clase
@@ -12,16 +13,18 @@ export class ExtendedControlField {
    */
   constructor(input?: Buffer | number | number[]) {
     if (input instanceof Buffer) {
-      this.buffer = input.length > 0 ? input.subarray(0, 1) : Buffer.alloc(1, 0);
-    } else if (Array.isArray(input)) {
-      this.buffer = Buffer.from(input.slice(0, 1));
-      if (this.buffer.length < 1) {
-        this.buffer = Buffer.alloc(1, 0);
+      if (input.length > 0) {
+        this._buffer = input.subarray(0, 1);
+        this._value = this._buffer[0];
+      } else {
+        this._value = 0;
       }
+    } else if (Array.isArray(input)) {
+      this._value = input.length > 0 ? input[0] & 0xff : 0;
     } else if (typeof input === "number") {
-      this.buffer = Buffer.alloc(1, input & 0xff);
+      this._value = input & 0xff;
     } else {
-      this.buffer = Buffer.alloc(1, 0);
+      this._value = 0;
     }
   }
 
@@ -29,21 +32,25 @@ export class ExtendedControlField {
    * Obtiene el buffer completo del CTRLE (1 octeto).
    */
   getBuffer(): Buffer {
-    return this.buffer;
+    if (this._buffer === null) {
+      this._buffer = Buffer.from([this._value]);
+    }
+    return this._buffer;
   }
 
   /**
    * Representación en hexadecimal (2 dígitos).
    */
   toHexString(): string {
-    return this.buffer[0].toString(16).padStart(2, "0").toUpperCase();
+    const val = this._buffer !== null ? this._buffer[0] : this._value;
+    return val.toString(16).padStart(2, "0").toUpperCase();
   }
 
   /**
    * Valor numérico (0..255).
    */
   toNumber(): number {
-    return this.buffer[0];
+    return this._buffer !== null ? this._buffer[0] : this._value;
   }
 
   /**
@@ -52,15 +59,17 @@ export class ExtendedControlField {
    *  - 1 => Group Address
    */
   get addressType(): AddressType {
-    return this.buffer[0] & 0x80 ? AddressType.GROUP : AddressType.INDIVIDUAL;
+    const val = this._buffer !== null ? this._buffer[0] : this._value;
+    return val & 0x80 ? AddressType.GROUP : AddressType.INDIVIDUAL;
   }
 
   set addressType(type: AddressType) {
-    if (type === AddressType.GROUP) {
-      this.buffer[0] |= 0x80; // bit7 = 1
-    } else {
-      this.buffer[0] &= 0x7f; // bit7 = 0
+    const cur = this._buffer !== null ? this._buffer[0] : this._value;
+    const next = type === AddressType.GROUP ? cur | 0x80 : cur & 0x7f;
+    if (this._buffer !== null) {
+      this._buffer[0] = next;
     }
+    this._value = next;
   }
 
   /**
@@ -69,37 +78,49 @@ export class ExtendedControlField {
   get hopCount(): number {
     // bits6..4 => 0111 0000 => 0x70
     // SHIFT 4 => 3 bits
-    return (this.buffer[0] & 0x70) >> 4;
+    const val = this._buffer !== null ? this._buffer[0] : this._value;
+    return (val & 0x70) >> 4;
   }
 
   set hopCount(value: number) {
     if (value < 0 || value > 7) {
       throw new Error("HopCount debe estar entre 0..7");
     }
+    const cur = this._buffer !== null ? this._buffer[0] : this._value;
     // Preserva bit7 y bits3..0 => 0x8F => 1000 1111
-    this.buffer[0] = (this.buffer[0] & 0x8f) | ((value & 0x07) << 4);
+    const next = (cur & 0x8f) | ((value & 0x07) << 4);
+    if (this._buffer !== null) {
+      this._buffer[0] = next;
+    }
+    this._value = next;
   }
 
   /**
    * Extended Frame Format (bits 3..0) => 4 bits (0..15).
    */
   get eff(): ExtendedFrameFormat {
-    return (this.buffer[0] & 0x0f) as ExtendedFrameFormat;
+    const val = this._buffer !== null ? this._buffer[0] : this._value;
+    return (val & 0x0f) as ExtendedFrameFormat;
   }
 
   set eff(value: ExtendedFrameFormat) {
     if (value < 0 || value > 15) {
       throw new Error("EFF debe estar en el rango 0..15");
     }
+    const cur = this._buffer !== null ? this._buffer[0] : this._value;
     // Preserva bits7..4 => 0xF0 => 1111 0000
-    this.buffer[0] = (this.buffer[0] & 0xf0) | (value & 0x0f);
+    const next = (cur & 0xf0) | (value & 0x0f);
+    if (this._buffer !== null) {
+      this._buffer[0] = next;
+    }
+    this._value = next;
   }
 
   /**
    * Descripción detallada del CTRLE
    */
   describe() {
-    const val = this.buffer[0];
+    const val = this._buffer !== null ? this._buffer[0] : this._value;
     return {
       obj: this.constructor.name,
       hex: `0x${this.toHexString()}`,

@@ -89,6 +89,41 @@ interface TcpClientContext {
   closed: boolean;
 }
 
+interface CachedIpv4Interface {
+  address: string;
+  netmask: string;
+  addressInt: number;
+  netmaskInt: number;
+  networkInt: number;
+}
+
+function parseIpv4ToInt(ip: string): number {
+  const len = ip.length;
+  if (len < 7 || len > 15) return -1;
+  let octets = 0;
+  let val = 0;
+  let digits = 0;
+  let acc = 0;
+  for (let i = 0; i < len; i++) {
+    const c = ip.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      val = val * 10 + (c - 48);
+      digits++;
+      if (digits > 3 || val > 255) return -1;
+    } else if (c === 46) {
+      if (digits === 0 || octets >= 3) return -1;
+      acc = (acc << 8) | val;
+      octets++;
+      val = 0;
+      digits = 0;
+    } else {
+      return -1;
+    }
+  }
+  if (octets !== 3 || digits === 0) return -1;
+  return ((acc << 8) | val) >>> 0;
+}
+
 interface RequestContext {
   transport: "udp" | "tcp";
   remoteAddress: string;
@@ -97,7 +132,6 @@ interface RequestContext {
   tcpContext?: TcpClientContext;
   secureSession?: ServerSecureSession;
   secureUserId?: number;
-  sendToEndpoint: (buf: Buffer, hpai?: HPAI) => void;
 }
 
 /**
@@ -113,16 +147,19 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
   private isRoutingBusy: boolean = false;
   private routingBusyTimer: NodeJS.Timeout | null = null;
   private msgQueue: Buffer[] = [];
+  private msgQueueHead: number = 0;
   private isProcessingQueue: boolean = false;
   private lastSentTime: number = 0;
 
   private busyCounter: number = 0; // N for random wait time calculation
   private lastBusyTime: number = 0;
-  private decrementTimer: NodeJS.Timeout | null = null;
-  private decrementInterval: NodeJS.Timeout | null = null;
 
   // [MEJORA] Almacenamos la IA en formato entero para el filtro anti-eco rápido
   private serverIAInt: number;
+  private readonly serverMacBuffer: Buffer;
+  private cachedInterfaces: CachedIpv4Interface[] = [];
+  private cachedInterfacesAtMs: number = 0;
+  private cachedDefaultNetInfo: { address: string; netmask: string } | null = null;
 
   private _tunnelConnections = new Map<number, TunnelConnection>();
 
@@ -228,6 +265,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
     routingOptions.friendlyName = options.friendlyName || "KNX.ts";
     routingOptions.macAddress = options.macAddress || netInfo.mac;
+    this.serverMacBuffer = Buffer.from((routingOptions.macAddress ?? "").replace(/[:-]/g, ""), "hex");
     routingOptions.routingDelay = options.routingDelay ?? 20;
     if (routingOptions.MAX_PENDING_REQUESTS_PER_CLIENT)
       this.MAX_PENDING_REQUESTS_PER_CLIENT = routingOptions.MAX_PENDING_REQUESTS_PER_CLIENT;
@@ -456,11 +494,47 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     }, delay);
   }
 
+  private refreshCachedInterfaces(): void {
+    const interfaces = os.networkInterfaces();
+    const list: CachedIpv4Interface[] = [];
+    for (const name of Object.keys(interfaces)) {
+      const entries = interfaces[name];
+      if (!entries) continue;
+      for (let i = 0; i < entries.length; i++) {
+        const netIf = entries[i];
+        if (netIf.family === "IPv4" && !netIf.internal) {
+          const addressInt = parseIpv4ToInt(netIf.address);
+          const netmaskInt = parseIpv4ToInt(netIf.netmask);
+          if (addressInt >= 0 && netmaskInt >= 0) {
+            list.push({
+              address: netIf.address,
+              netmask: netIf.netmask,
+              addressInt,
+              netmaskInt,
+              networkInt: (addressInt & netmaskInt) >>> 0,
+            });
+          }
+        }
+      }
+    }
+    this.cachedInterfaces = list;
+    this.cachedDefaultNetInfo = getNetworkInfo();
+    this.cachedInterfacesAtMs = Date.now();
+  }
+
+  private getCachedInterfaces(): CachedIpv4Interface[] {
+    if (this.cachedInterfaces.length === 0 || Date.now() - this.cachedInterfacesAtMs > 60000) {
+      this.refreshCachedInterfaces();
+    }
+    return this.cachedInterfaces;
+  }
+
   private async performConnect(): Promise<void> {
     if (this.socket || this.tcpServer) {
       return;
     }
 
+    this.refreshCachedInterfaces();
     this.socket = dgram.createSocket({ type: "udp4", reuseAddr: true });
 
     this.socket.on("message", (msg, rinfo) => {
@@ -707,15 +781,11 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
   private clearTimers() {
     if (this.routingBusyTimer) clearTimeout(this.routingBusyTimer);
-    if (this.decrementTimer) clearTimeout(this.decrementTimer);
-    if (this.decrementInterval) clearInterval(this.decrementInterval);
     this.routingBusyTimer = null;
-    this.decrementTimer = null;
-    this.decrementInterval = null;
 
-    this._tunnelConnections.forEach((conn) => {
+    for (const conn of this._tunnelConnections.values()) {
       conn.close();
-    });
+    }
     this._tunnelConnections.clear();
   }
 
@@ -857,10 +927,36 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     return null;
   }
 
-  private handleTcpFrame(ctx: TcpClientContext, frame: Buffer): void {
-    const header = KNXnetIPHeader.fromBuffer(frame);
+  private sendToContext(ctx: RequestContext, buf: Buffer, targetHPAI?: HPAI): void {
+    if (ctx.transport === "tcp") {
+      const tcpCtx = ctx.tcpContext;
+      if (!tcpCtx || tcpCtx.closed || tcpCtx.socket.destroyed) return;
+      if (ctx.secureSession) {
+        if (ctx.secureSession.state !== ServerSecureSessionState.AUTHENTICATED) return;
+        try {
+          tcpCtx.socket.write(ctx.secureSession.wrap(buf));
+        } catch (err: any) {
+          this.logger.debug(`Failed writing wrapped frame on ${tcpCtx.id}: ${err?.message ?? err}`);
+        }
+      } else {
+        tcpCtx.socket.write(buf);
+      }
+      return;
+    }
 
-    if (header.serviceType === KNXnetIPServiceType.SESSION_REQUEST) {
+    if (!this.socket) return;
+    const port = targetHPAI ? targetHPAI.port : ctx.remotePort;
+    const addr = targetHPAI ? targetHPAI.ipAddress : ctx.remoteAddress;
+    if (port > 0 && addr !== "" && addr !== "0.0.0.0") {
+      (this.socket as dgram.Socket).send(buf, port, addr);
+    }
+  }
+
+  private handleTcpFrame(ctx: TcpClientContext, frame: Buffer): void {
+    const packed = KNXnetIPHeader.validateAndRead(frame, 0);
+    const serviceType = (packed >>> 16) as KNXnetIPServiceType;
+
+    if (serviceType === KNXnetIPServiceType.SESSION_REQUEST) {
       if (!this.hasUnicastSecurity) {
         this.logger.debug(`Ignoring SESSION_REQUEST on ${ctx.id}: server has no unicast security credentials`);
         return;
@@ -909,12 +1005,12 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       return;
     }
 
-    if (header.serviceType === KNXnetIPServiceType.SECURE_WRAPPER) {
+    if (serviceType === KNXnetIPServiceType.SECURE_WRAPPER) {
       if (!this.hasUnicastSecurity) return;
 
-      let wrapperInfo: ReturnType<typeof SecureWrapper.parseHeader>;
+      let wrapperInfo: ReturnType<typeof SecureWrapper.parseHeaderView>;
       try {
-        wrapperInfo = SecureWrapper.parseHeader(frame);
+        wrapperInfo = SecureWrapper.parseHeaderView(frame);
       } catch (err: any) {
         this.logger.warn(`Discarding malformed SECURE_WRAPPER on ${ctx.id}: ${err?.message ?? err}`);
         return;
@@ -927,7 +1023,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
         return;
       }
 
-      const authResult = session.handleWrappedFrame(frame);
+      const authResult = session.handleWrappedFrame(frame, wrapperInfo);
       if (!authResult) return;
 
       const reqCtx: RequestContext = {
@@ -937,38 +1033,28 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
         tcpContext: ctx,
         secureSession: session,
         secureUserId: authResult.userId,
-        sendToEndpoint: (buf: Buffer) => {
-          if (ctx.closed || ctx.socket.destroyed || session.state !== ServerSecureSessionState.AUTHENTICATED) return;
-          try {
-            ctx.socket.write(session.wrap(buf));
-          } catch (err: any) {
-            this.logger.debug(`Failed writing wrapped frame on ${ctx.id}: ${err?.message ?? err}`);
-          }
-        },
       };
 
-      this.dispatchUnicastFrame(authResult.innerFrame, reqCtx);
+      this.dispatchUnicastFrame(authResult.innerFrame, reqCtx, authResult.serviceType);
       return;
     }
 
     // Plaintext KNXnet/IP frame on TCP: discovery & self-description are always permitted
     if (
       !this.allowPlainTcp &&
-      header.serviceType !== KNXnetIPServiceType.DESCRIPTION_REQUEST &&
-      header.serviceType !== KNXnetIPServiceType.SEARCH_REQUEST_EXTENDED
+      serviceType !== KNXnetIPServiceType.DESCRIPTION_REQUEST &&
+      serviceType !== KNXnetIPServiceType.SEARCH_REQUEST_EXTENDED
     ) {
-      if (header.serviceType === KNXnetIPServiceType.CONNECT_REQUEST) {
-        const errResp = Buffer.concat([
-          new KNXnetIPHeader(KNXnetIPServiceType.CONNECT_RESPONSE, 8).toBuffer(),
-          Buffer.from([0x00, KNXnetIPErrorCodes.E_AUTHORISATION_ERROR]),
-        ]);
+      if (serviceType === KNXnetIPServiceType.CONNECT_REQUEST) {
+        const errResp = Buffer.alloc(8);
+        KNXnetIPHeader.writeTo(errResp, 0, KNXnetIPServiceType.CONNECT_RESPONSE, 8);
+        errResp[6] = 0x00;
+        errResp[7] = KNXnetIPErrorCodes.E_AUTHORISATION_ERROR;
         if (!ctx.closed && !ctx.socket.destroyed) {
           ctx.socket.write(errResp);
         }
       } else {
-        this.logger.debug(
-          `Ignoring plaintext service 0x${header.serviceType.toString(16)} on ${ctx.id} (allowPlainTcp=false)`,
-        );
+        this.logger.debug(`Ignoring plaintext service 0x${serviceType.toString(16)} on ${ctx.id} (allowPlainTcp=false)`);
       }
       return;
     }
@@ -978,13 +1064,39 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       remoteAddress: ctx.remoteAddress,
       remotePort: ctx.remotePort,
       tcpContext: ctx,
-      sendToEndpoint: (buf: Buffer) => {
-        if (!ctx.closed && !ctx.socket.destroyed) {
-          ctx.socket.write(buf);
-        }
-      },
     };
-    this.dispatchUnicastFrame(frame, reqCtx);
+    this.dispatchUnicastFrame(frame, reqCtx, serviceType);
+  }
+
+  private static extractSrcIAInt(cemiBuffer: Buffer): number {
+    if (cemiBuffer.length < 6) return -1;
+    const msgCode = cemiBuffer[0];
+    if (msgCode !== 0x11 && msgCode !== 0x29 && msgCode !== 0x2e && msgCode !== 0x13 && msgCode !== 0x25) {
+      return -1;
+    }
+    const addInfoLen = cemiBuffer[1];
+    const srcOffset = 4 + addInfoLen;
+    if (cemiBuffer.length < srcOffset + 2) return -1;
+    return cemiBuffer.readUInt16BE(srcOffset);
+  }
+
+  private forwardToTunnels(cemiBuffer: Buffer, srcIAInt: number): void {
+    if (this._tunnelConnections.size === 0) return;
+    let busmonBody: Buffer | null = null;
+    for (const conn of this._tunnelConnections.values()) {
+      // Echo cancellation: Don't forward back to the client that originated this message
+      if (srcIAInt === conn.knxAddress) {
+        continue;
+      }
+
+      if (conn.knxLayer === KNXLayer.BUSMONITOR_LAYER) {
+        if (!busmonBody) busmonBody = this.convertDataIndToBusmonInd(cemiBuffer);
+        conn.enqueue(busmonBody, KNXnetIPServiceType.TUNNELLING_REQUEST);
+      } else {
+        // Link Layer or Raw Layer
+        conn.enqueue(cemiBuffer, KNXnetIPServiceType.TUNNELLING_REQUEST);
+      }
+    }
   }
 
   /**
@@ -1009,12 +1121,19 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     if (Buffer.isBuffer(wireData)) {
       cemiBuffer = wireData;
       try {
-        cemi = CEMI.fromBuffer(wireData);
+        cemi = wireData === data && plainCemi ? plainCemi : CEMI.fromBuffer(wireData);
         if ("controlField2" in cemi) {
           const cf2 = cemi.controlField2 as ExtendedControlField;
           const hopCount = cf2.hopCount;
           if (hopCount === 0) return;
-          if (hopCount < 7) cf2.hopCount = hopCount - 1;
+          if (hopCount < 7) {
+            cf2.hopCount = hopCount - 1;
+            const cf2Offset = 2 + (cemiBuffer.length > 1 ? cemiBuffer[1] : 0) + 1;
+            if (cf2Offset < cemiBuffer.length) {
+              cemiBuffer = Buffer.from(cemiBuffer);
+              cemiBuffer[cf2Offset] = cf2.toNumber();
+            }
+          }
         }
       } catch (e: any) {
         this.logger.debug("Error parsing CEMI buffer" + e.message);
@@ -1042,23 +1161,8 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     }
 
     if (cemi) {
-      const body = cemiBuffer;
-      const srcIAStr = "sourceAddress" in cemi ? cemi.sourceAddress : "";
-      let busmonBody: Buffer | null = null;
-      this._tunnelConnections.forEach((conn) => {
-        // Echo cancellation: Don't forward back to the client that originated this message
-        if (srcIAStr === conn.knxAddressStr) {
-          return;
-        }
-
-        if (conn.knxLayer === KNXLayer.BUSMONITOR_LAYER) {
-          if (!busmonBody) busmonBody = this.convertDataIndToBusmonInd(body);
-          conn.enqueue(busmonBody, KNXnetIPServiceType.TUNNELLING_REQUEST);
-        } else {
-          // Link Layer or Raw Layer
-          conn.enqueue(body, KNXnetIPServiceType.TUNNELLING_REQUEST);
-        }
-      });
+      const srcIAInt = KNXnetIPServer.extractSrcIAInt(cemiBuffer);
+      this.forwardToTunnels(cemiBuffer, srcIAInt);
     }
 
     await this.enqueuePacket(cemiBuffer);
@@ -1069,34 +1173,45 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
    * @param cemiBuffer The CEMI buffer to send.
    */
   async sendRaw(cemiBuffer: Buffer): Promise<void> {
-    let cemi: CEMIInstance | undefined = undefined;
-    try {
-      cemi = CEMI.fromBuffer(cemiBuffer);
-    } catch (e: any) {
-      this.logger.debug("Error parsing CEMI buffer" + e.message);
-    }
-    if (!cemi) return;
-    this.emit("send", cemi);
-    if (!this.isEventsDelegated && "destinationAddress" in cemi) {
-      this.emit(cemi.destinationAddress, cemi);
-    }
-    const body = cemiBuffer;
-    const srcIAStr = "sourceAddress" in cemi ? cemi.sourceAddress : "";
-    let busmonBody: Buffer | null = null;
-    this._tunnelConnections.forEach((conn) => {
-      // Echo cancellation: Don't forward back to the client that originated this message
-      if (srcIAStr === conn.knxAddressStr) {
-        return;
-      }
+    return this.sendRawInternal(cemiBuffer);
+  }
 
-      if (conn.knxLayer === KNXLayer.BUSMONITOR_LAYER) {
-        if (!busmonBody) busmonBody = this.convertDataIndToBusmonInd(body);
-        conn.enqueue(busmonBody, KNXnetIPServiceType.TUNNELLING_REQUEST);
-      } else {
-        // Link Layer or Raw Layer
-        conn.enqueue(body, KNXnetIPServiceType.TUNNELLING_REQUEST);
+  private async sendRawInternal(
+    cemiBuffer: Buffer,
+    parsedCemi?: CEMIInstance,
+    trustedValid: boolean = false,
+  ): Promise<void> {
+    const needSendEvent = this.listenerCount("send") > 0;
+    const needDestEvent = !this.isEventsDelegated;
+
+    let cemi: CEMIInstance | undefined = parsedCemi;
+    if (!cemi && (!trustedValid || needSendEvent || needDestEvent)) {
+      try {
+        cemi = CEMI.fromBuffer(cemiBuffer);
+      } catch (e: any) {
+        this.logger.debug("Error parsing CEMI buffer" + e.message);
       }
-    });
+    } else if (cemi && (needSendEvent || needDestEvent) && cemiBuffer.length > 0 && cemi.messageCode !== cemiBuffer[0]) {
+      try {
+        cemi = CEMI.fromBuffer(cemiBuffer);
+      } catch (e: any) {
+        this.logger.debug("Error parsing CEMI buffer" + e.message);
+      }
+    }
+
+    if (!trustedValid && !cemi) return;
+
+    if (cemi) {
+      if (needSendEvent) {
+        this.emit("send", cemi);
+      }
+      if (needDestEvent && "destinationAddress" in cemi) {
+        this.emit(cemi.destinationAddress, cemi);
+      }
+    }
+
+    const srcIAInt = KNXnetIPServer.extractSrcIAInt(cemiBuffer);
+    this.forwardToTunnels(cemiBuffer, srcIAInt);
     await this.enqueuePacket(cemiBuffer);
   }
 
@@ -1120,31 +1235,29 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
   }
 
   private async enqueuePacket(cemiBuffer: Buffer): Promise<void> {
-    if (this.msgQueue.length >= this.MAX_QUEUE_SIZE) {
+    const queueLen = this.msgQueue.length - this.msgQueueHead;
+    if (queueLen >= this.MAX_QUEUE_SIZE) {
       this.sendLostMessage(1);
       this.emit("queue_overflow");
       return;
     }
 
     // Per 03_08_05 §4.1, ROUTING_INDICATION carries L_Data.ind (0x29) / L_Raw.ind (0x2d), not L_Data.req (0x11)
-    let routingPayload = cemiBuffer;
-    if (cemiBuffer.length > 0 && cemiBuffer[0] === 0x11) {
-      routingPayload = Buffer.from(cemiBuffer);
-      routingPayload[0] = 0x29;
-    } else if (cemiBuffer.length > 0 && cemiBuffer[0] === 0x10) {
-      routingPayload = Buffer.from(cemiBuffer);
-      routingPayload[0] = 0x2d;
+    const totalLen = KNXnetIPHeader.HEADER_SIZE_10 + cemiBuffer.length;
+    const packet = Buffer.alloc(totalLen);
+    KNXnetIPHeader.writeTo(packet, 0, KNXnetIPServiceType.ROUTING_INDICATION, totalLen);
+    cemiBuffer.copy(packet, 6);
+    if (cemiBuffer.length > 0) {
+      if (packet[6] === 0x11) packet[6] = 0x29;
+      else if (packet[6] === 0x10) packet[6] = 0x2d;
     }
 
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.ROUTING_INDICATION, 0);
-    header.totalLength = KNXnetIPHeader.HEADER_SIZE_10 + routingPayload.length;
-    const packet = Buffer.concat([header.toBuffer(), routingPayload]);
-
     this.msgQueue.push(packet);
+    const newQueueLen = this.msgQueue.length - this.msgQueueHead;
 
-    if (this.msgQueue.length >= this.BUSY_THRESHOLD && !this.isRoutingBusy) {
+    if (newQueueLen >= this.BUSY_THRESHOLD && !this.isRoutingBusy) {
       const routingOptions = this.options;
-      const waitTime = (routingOptions.routingDelay ?? 20) * this.msgQueue.length;
+      const waitTime = (routingOptions.routingDelay ?? 20) * newQueueLen;
       this.sendRoutingBusy(Math.min(100, waitTime));
     }
 
@@ -1158,11 +1271,10 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
   private sendLostMessage(count: number): void {
     const lostMsg = new RoutingLostMessage(0, count);
     const msgBody = lostMsg.toBuffer();
-    const header = new KNXnetIPHeader(
-      KNXnetIPServiceType.ROUTING_LOST_MESSAGE,
-      KNXnetIPHeader.HEADER_SIZE_10 + msgBody.length,
-    );
-    const packet = Buffer.concat([header.toBuffer(), msgBody]);
+    const totalLen = KNXnetIPHeader.HEADER_SIZE_10 + msgBody.length;
+    const packet = Buffer.alloc(totalLen);
+    KNXnetIPHeader.writeTo(packet, 0, KNXnetIPServiceType.ROUTING_LOST_MESSAGE, totalLen);
+    msgBody.copy(packet, 6);
     const outPacket = this.secureRoutingTimer ? this.secureRoutingTimer.wrapMulticastFrame(packet) : packet;
 
     if (this.socket && this.routingSendPort > 0) {
@@ -1175,8 +1287,10 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
   private sendRoutingBusy(waitTime: number): void {
     const busyMsg = new RoutingBusy(0, waitTime, 0x0000);
     const msgBody = busyMsg.toBuffer();
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.ROUTING_BUSY, KNXnetIPHeader.HEADER_SIZE_10 + msgBody.length);
-    const packet = Buffer.concat([header.toBuffer(), msgBody]);
+    const totalLen = KNXnetIPHeader.HEADER_SIZE_10 + msgBody.length;
+    const packet = Buffer.alloc(totalLen);
+    KNXnetIPHeader.writeTo(packet, 0, KNXnetIPServiceType.ROUTING_BUSY, totalLen);
+    msgBody.copy(packet, 6);
     const outPacket = this.secureRoutingTimer ? this.secureRoutingTimer.wrapMulticastFrame(packet) : packet;
 
     if (this.socket && this.routingSendPort > 0) {
@@ -1187,7 +1301,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
   }
 
   private processQueue() {
-    if (this.isProcessingQueue || this.isRoutingBusy || this.msgQueue.length === 0) return;
+    if (this.isProcessingQueue || this.isRoutingBusy || this.msgQueueHead >= this.msgQueue.length) return;
 
     this.isProcessingQueue = true;
     const routingOptions = this.options;
@@ -1199,7 +1313,11 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
         return;
       }
 
-      const packet = this.msgQueue.shift();
+      const packet = this.msgQueueHead < this.msgQueue.length ? this.msgQueue[this.msgQueueHead++] : undefined;
+      if (this.msgQueueHead > 32 && this.msgQueueHead * 2 >= this.msgQueue.length) {
+        this.msgQueue = this.msgQueue.slice(this.msgQueueHead);
+        this.msgQueueHead = 0;
+      }
       if (packet) {
         const outPacket = this.secureRoutingTimer ? this.secureRoutingTimer.wrapMulticastFrame(packet) : packet;
         const startTime = Date.now();
@@ -1207,7 +1325,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
           if (err) this.emit("error", err);
           this.lastSentTime = Date.now();
           this.isProcessingQueue = false;
-          if (this.msgQueue.length > 0) {
+          if (this.msgQueueHead < this.msgQueue.length) {
             const elapsed = this.lastSentTime - startTime;
             const nextWait = Math.max(0, delay - elapsed);
             if (nextWait === 0) setImmediate(() => this.processQueue());
@@ -1227,22 +1345,22 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
   private handleMessage(msg: Buffer, rinfo: dgram.RemoteInfo, isFromSecureWrapper: boolean = false) {
     try {
-      const header = KNXnetIPHeader.fromBuffer(msg);
+      const packed = KNXnetIPHeader.validateAndRead(msg, 0);
+      const serviceType = (packed >>> 16) as KNXnetIPServiceType;
       const body = msg.subarray(6);
-      const ourAddress = this.socket ? (this.socket as dgram.Socket).address() : null;
 
       // Filtro Anti-Eco inicial por IP/Puerto
       if (
         !isFromSecureWrapper &&
-        ourAddress &&
+        this._udpPort > 0 &&
         rinfo.address === this.options.localIp &&
-        rinfo.port === ourAddress.port
+        rinfo.port === this._udpPort
       )
         return;
       this.logger.debug(
-        `Received message from ${rinfo.address}:${rinfo.port} with service type ${header.serviceType} => ${KNXnetIPServiceType[header.serviceType]}`,
+        `Received message from ${rinfo.address}:${rinfo.port} with service type ${serviceType} => ${KNXnetIPServiceType[serviceType]}`,
       );
-      switch (header.serviceType) {
+      switch (serviceType) {
         case KNXnetIPServiceType.TIMER_NOTIFY: {
           if (this.secureRoutingTimer && !isFromSecureWrapper) {
             try {
@@ -1280,42 +1398,35 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
             return;
           }
           // [MEJORA] Filtro Anti-Eco Seguro leyendo la Individual Address (IA) origen del CEMI
-          const addInfoLen = body[1];
-          if (body.length >= 6 + addInfoLen) {
-            const srcIA = body.readUInt16BE(4 + addInfoLen);
-            if (srcIA === this.serverIAInt) {
-              return; // Es nuestro propio paquete Multicast reenviado por el router
-            }
+          const srcIA = KNXnetIPServer.extractSrcIAInt(body);
+          if (srcIA === this.serverIAInt) {
+            return; // Es nuestro propio paquete Multicast reenviado por el router
           }
-          this.emit("raw_indication", body);
+          if (this.listenerCount("raw_indication") > 0) {
+            this.emit("raw_indication", body);
+          }
           try {
-            const rawCemi = CEMI.fromBuffer(body);
-            const cemi = this.processIncomingCemi(rawCemi);
-            if (cemi) {
-              this.emit("indication", cemi);
-              if (!this.isCacheDelegated) {
-                GroupAddressCache.getInstance().processCEMI(
-                  cemi as InstanceType<(typeof CEMI)["DataLinkLayerCEMI"]["L_Data.ind"]>,
-                );
+            const needCemiParse =
+              this.dataSecure !== null ||
+              this.listenerCount("indication") > 0 ||
+              !this.isCacheDelegated ||
+              !this.isEventsDelegated;
+            if (needCemiParse) {
+              const rawCemi = CEMI.fromBuffer(body);
+              const cemi = this.processIncomingCemi(rawCemi);
+              if (cemi) {
+                this.emit("indication", cemi);
+                if (!this.isCacheDelegated) {
+                  GroupAddressCache.getInstance().processCEMI(
+                    cemi as InstanceType<(typeof CEMI)["DataLinkLayerCEMI"]["L_Data.ind"]>,
+                  );
+                }
+                if (!this.isEventsDelegated && "destinationAddress" in cemi) {
+                  this.emit(cemi.destinationAddress, cemi);
+                }
               }
-              if ("destinationAddress" in cemi) this.emit(cemi.destinationAddress, cemi);
             }
-            const srcIAStr = "sourceAddress" in rawCemi ? rawCemi.sourceAddress : "";
-            let busmonBody: Buffer | null = null;
-            this._tunnelConnections.forEach((conn) => {
-              // Echo cancellation: Don't forward back to the client that originated this message
-              if (srcIAStr === conn.knxAddressStr) {
-                return;
-              }
-
-              if (conn.knxLayer === KNXLayer.BUSMONITOR_LAYER) {
-                if (!busmonBody) busmonBody = this.convertDataIndToBusmonInd(body);
-                conn.enqueue(busmonBody, KNXnetIPServiceType.TUNNELLING_REQUEST);
-              } else {
-                // Link Layer or Raw Layer
-                conn.enqueue(body, KNXnetIPServiceType.TUNNELLING_REQUEST);
-              }
-            });
+            this.forwardToTunnels(body, srcIA);
           } catch (e) {
             this.logger.error(e);
           }
@@ -1338,8 +1449,13 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
           this.emit("routing_system_broadcast", body);
           break;
         default: {
-          const ctx = this.createUdpContext(rinfo);
-          this.dispatchUnicastFrame(msg, ctx);
+          const ctx: RequestContext = {
+            transport: "udp",
+            remoteAddress: rinfo.address,
+            remotePort: rinfo.port,
+            rinfo,
+          };
+          this.dispatchUnicastFrame(msg, ctx, serviceType);
           break;
         }
       }
@@ -1348,26 +1464,10 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     }
   }
 
-  private createUdpContext(rinfo: dgram.RemoteInfo): RequestContext {
-    return {
-      transport: "udp",
-      remoteAddress: rinfo.address,
-      remotePort: rinfo.port,
-      rinfo,
-      sendToEndpoint: (buf: Buffer, targetHPAI?: HPAI) => {
-        if (!this.socket) return;
-        const port = targetHPAI ? targetHPAI.port : rinfo.port;
-        const addr = targetHPAI ? targetHPAI.ipAddress : rinfo.address;
-        if (port > 0 && addr !== "" && addr !== "0.0.0.0") {
-          (this.socket as dgram.Socket).send(buf, port, addr);
-        }
-      },
-    };
-  }
-
-  private dispatchUnicastFrame(msg: Buffer, ctx: RequestContext): void {
-    const header = KNXnetIPHeader.fromBuffer(msg);
-    switch (header.serviceType) {
+  private dispatchUnicastFrame(msg: Buffer, ctx: RequestContext, preParsedServiceType?: KNXnetIPServiceType): void {
+    const serviceType =
+      preParsedServiceType ?? ((KNXnetIPHeader.validateAndRead(msg, 0) >>> 16) as KNXnetIPServiceType);
+    switch (serviceType) {
       case KNXnetIPServiceType.SEARCH_REQUEST:
         // 03_08_02 §7.6.1: SEARCH_REQUEST is only allowed over UDP
         if (ctx.transport === "udp" && ctx.rinfo) {
@@ -1410,7 +1510,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
         break;
       default:
         this.logger.debug(
-          `Unhandled unicast service 0x${header.serviceType.toString(16)} on ${ctx.transport} from ${ctx.remoteAddress}:${ctx.remotePort}`,
+          `Unhandled unicast service 0x${serviceType.toString(16)} on ${ctx.transport} from ${ctx.remoteAddress}:${ctx.remotePort}`,
         );
     }
   }
@@ -1492,8 +1592,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
         case SRPType.SELECT_BY_MAC_ADDRESS: {
           if (srp.data.length !== 6) return { matched: false };
-          const serverMac = Buffer.from((this.options.macAddress ?? "").replace(/[:-]/g, ""), "hex");
-          if (serverMac.length !== 6 || !srp.data.equals(serverMac)) {
+          if (this.serverMacBuffer.length !== 6 || !srp.data.equals(this.serverMacBuffer)) {
             return { matched: false };
           }
           break;
@@ -1553,7 +1652,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
     // 03_08_02 §7.6.2 / §7.6.4.1: Always announce the UDP control endpoint HPAI
     const localIp = this.getLocalIpForContext(ctx);
-    const udpPort = this.socket ? (this.socket as dgram.Socket).address().port : this._udpPort;
+    const udpPort = this._udpPort || (this.socket ? (this.socket as dgram.Socket).address().port : 0);
     const serverHPAI = new HPAI(HostProtocolCode.IPV4_UDP, localIp, udpPort);
 
     this.logger.debug(
@@ -1562,9 +1661,12 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
     const dibs = this.getIdentificationDIBs(responseType, localIp, requestedDibs, !!ctx.secureSession);
     const body = Buffer.concat([serverHPAI.toBuffer(), ...dibs.map((d) => d.toBuffer())]);
-    const responseHeader = new KNXnetIPHeader(responseType, KNXnetIPHeader.HEADER_SIZE_10 + body.length);
+    const totalLen = KNXnetIPHeader.HEADER_SIZE_10 + body.length;
+    const response = Buffer.alloc(totalLen);
+    KNXnetIPHeader.writeTo(response, 0, responseType, totalLen);
+    body.copy(response, 6);
 
-    ctx.sendToEndpoint(Buffer.concat([responseHeader.toBuffer(), body]), clientHPAI);
+    this.sendToContext(ctx, response, clientHPAI);
   }
 
   private handleDescriptionRequest(msg: Buffer, ctx: RequestContext) {
@@ -1580,44 +1682,42 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       !!ctx.secureSession,
     );
     const body = Buffer.concat(dibs.map((d) => d.toBuffer()));
-    const responseHeader = new KNXnetIPHeader(
-      KNXnetIPServiceType.DESCRIPTION_RESPONSE,
-      KNXnetIPHeader.HEADER_SIZE_10 + body.length,
-    );
+    const totalLen = KNXnetIPHeader.HEADER_SIZE_10 + body.length;
+    const response = Buffer.alloc(totalLen);
+    KNXnetIPHeader.writeTo(response, 0, KNXnetIPServiceType.DESCRIPTION_RESPONSE, totalLen);
+    body.copy(response, 6);
 
     this.logger.debug(
       `Responding to description request on ${ctx.transport} from ${ctx.remoteAddress}:${ctx.remotePort}`,
     );
 
     // 03_08_02 §7.7.2: On TCP, server sends DESCRIPTION_RESPONSE on the same TCP socket and keeps it open
-    ctx.sendToEndpoint(Buffer.concat([responseHeader.toBuffer(), body]), clientHPAI);
+    this.sendToContext(ctx, response, clientHPAI);
   }
 
   private getHPAI(rinfo?: dgram.RemoteInfo): HPAI {
+    const defaultNet = this.cachedDefaultNetInfo ?? getNetworkInfo();
     let localIp = this.options.localIp!;
     if (localIp === "0.0.0.0") {
-      localIp = getNetworkInfo().address;
+      localIp = defaultNet.address;
     }
 
     // [MEJORA] Multi-homed IP matching.
     // Ensure we report the local IP of the interface that can actually route back to the client.
     if (rinfo && rinfo.address) {
-      const interfaces = os.networkInterfaces();
-      const rinfoNum = rinfo.address.split(".").reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0;
-      for (const name of Object.keys(interfaces)) {
-        for (const net of interfaces[name]!) {
-          if (net.family === "IPv4" && !net.internal) {
-            const netNum = net.address.split(".").reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0;
-            const maskNum = net.netmask.split(".").reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0;
-            if ((rinfoNum & maskNum) === (netNum & maskNum)) {
-              localIp = net.address;
-            }
+      const rinfoNum = parseIpv4ToInt(rinfo.address);
+      if (rinfoNum >= 0) {
+        const interfaces = this.getCachedInterfaces();
+        for (let i = 0; i < interfaces.length; i++) {
+          const iface = interfaces[i];
+          if ((rinfoNum & iface.netmaskInt) === iface.networkInt) {
+            localIp = iface.address;
           }
         }
       }
     }
 
-    const udpPort = this.socket ? (this.socket as dgram.Socket).address().port : this._udpPort;
+    const udpPort = this._udpPort || (this.socket ? (this.socket as dgram.Socket).address().port : 0);
     return new HPAI(HostProtocolCode.IPV4_UDP, localIp, udpPort);
   }
 
@@ -1628,11 +1728,11 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     const ctrlCheck = this.validateHPAIForContext(clientControlHPAI, ctx);
     if (!ctrlCheck.valid) {
       if (ctrlCheck.protocolError && ctx.transport === "tcp") {
-        const errResp = Buffer.concat([
-          new KNXnetIPHeader(KNXnetIPServiceType.CONNECT_RESPONSE, 8).toBuffer(),
-          Buffer.from([0x00, KNXnetIPErrorCodes.E_HOST_PROTOCOL_TYPE]),
-        ]);
-        ctx.sendToEndpoint(errResp);
+        const errResp = Buffer.alloc(8);
+        KNXnetIPHeader.writeTo(errResp, 0, KNXnetIPServiceType.CONNECT_RESPONSE, 8);
+        errResp[6] = 0x00;
+        errResp[7] = KNXnetIPErrorCodes.E_HOST_PROTOCOL_TYPE;
+        this.sendToContext(ctx, errResp);
       } else {
         this.logger.warn(`Invalid Control HPAI from ${ctx.remoteAddress}. Dropping.`);
       }
@@ -1642,11 +1742,11 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     const dataCheck = this.validateHPAIForContext(clientDataHPAI, ctx);
     if (!dataCheck.valid) {
       if (dataCheck.protocolError) {
-        const errResp = Buffer.concat([
-          new KNXnetIPHeader(KNXnetIPServiceType.CONNECT_RESPONSE, 8).toBuffer(),
-          Buffer.from([0x00, KNXnetIPErrorCodes.E_HOST_PROTOCOL_TYPE]),
-        ]);
-        ctx.sendToEndpoint(errResp, clientControlHPAI);
+        const errResp = Buffer.alloc(8);
+        KNXnetIPHeader.writeTo(errResp, 0, KNXnetIPServiceType.CONNECT_RESPONSE, 8);
+        errResp[6] = 0x00;
+        errResp[7] = KNXnetIPErrorCodes.E_HOST_PROTOCOL_TYPE;
+        this.sendToContext(ctx, errResp, clientControlHPAI);
       } else {
         this.logger.warn(`Invalid Data HPAI from ${ctx.remoteAddress}. Dropping.`);
       }
@@ -1669,11 +1769,11 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       this.logger.warn(
         `Connect Request refused: userId=${ctx.secureUserId} is not authorized for DEVICE_MGMT_CONNECTION (requires userId=1)`,
       );
-      const responseHeader = new KNXnetIPHeader(KNXnetIPServiceType.CONNECT_RESPONSE, 8);
-      ctx.sendToEndpoint(
-        Buffer.concat([responseHeader.toBuffer(), Buffer.from([0, KNXnetIPErrorCodes.E_AUTHORISATION_ERROR])]),
-        clientControlHPAI,
-      );
+      const errResp = Buffer.alloc(8);
+      KNXnetIPHeader.writeTo(errResp, 0, KNXnetIPServiceType.CONNECT_RESPONSE, 8);
+      errResp[6] = 0x00;
+      errResp[7] = KNXnetIPErrorCodes.E_AUTHORISATION_ERROR;
+      this.sendToContext(ctx, errResp, clientControlHPAI);
       return;
     }
 
@@ -1707,7 +1807,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
             tcpConnectionId: ctx.tcpContext!.id,
             secureSessionId: ctx.secureSession?.sessionId,
             secureUserId: ctx.secureUserId,
-            sendPacket: (packet: Buffer) => ctx.sendToEndpoint(packet),
+            sendPacket: (packet: Buffer) => this.sendToContext(ctx, packet),
           }
         : {
             kind: "udp",
@@ -1740,16 +1840,16 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       );
       if (ctx.tcpContext) this.refreshTcpIdleTimer(ctx.tcpContext);
 
-      const body = Buffer.concat([
-        Buffer.from([channelId, status]),
-        serverDataHPAI.toBuffer(),
-        Buffer.from([0x02, ConnectionType.DEVICE_MGMT_CONNECTION]),
-      ]);
-      const responseHeader = new KNXnetIPHeader(
-        KNXnetIPServiceType.CONNECT_RESPONSE,
-        KNXnetIPHeader.HEADER_SIZE_10 + body.length,
-      );
-      ctx.sendToEndpoint(Buffer.concat([responseHeader.toBuffer(), body]), clientControlHPAI);
+      const hpaiBuf = serverDataHPAI.toBuffer();
+      const totalLen = KNXnetIPHeader.HEADER_SIZE_10 + 2 + hpaiBuf.length + 2;
+      const resp = Buffer.alloc(totalLen);
+      KNXnetIPHeader.writeTo(resp, 0, KNXnetIPServiceType.CONNECT_RESPONSE, totalLen);
+      resp[6] = channelId;
+      resp[7] = status;
+      hpaiBuf.copy(resp, 8);
+      resp[8 + hpaiBuf.length] = 0x02;
+      resp[9 + hpaiBuf.length] = ConnectionType.DEVICE_MGMT_CONNECTION;
+      this.sendToContext(ctx, resp, clientControlHPAI);
       return;
     } else if (cri.connectionType === ConnectionType.TUNNEL_CONNECTION) {
       let assignedAddress: number = knxAddress ?? 0;
@@ -1813,21 +1913,27 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
         );
         if (ctx.tcpContext) this.refreshTcpIdleTimer(ctx.tcpContext);
 
-        const crd = new CRD(cri.connectionType, assignedAddress);
-        const body = Buffer.concat([Buffer.from([channelId, status]), serverDataHPAI.toBuffer(), crd.toBuffer()]);
-        const responseHeader = new KNXnetIPHeader(
-          KNXnetIPServiceType.CONNECT_RESPONSE,
-          KNXnetIPHeader.HEADER_SIZE_10 + body.length,
-        );
-        ctx.sendToEndpoint(Buffer.concat([responseHeader.toBuffer(), body]), clientControlHPAI);
+        const crdBuf = new CRD(cri.connectionType, assignedAddress).toBuffer();
+        const hpaiBuf = serverDataHPAI.toBuffer();
+        const totalLen = KNXnetIPHeader.HEADER_SIZE_10 + 2 + hpaiBuf.length + crdBuf.length;
+        const resp = Buffer.alloc(totalLen);
+        KNXnetIPHeader.writeTo(resp, 0, KNXnetIPServiceType.CONNECT_RESPONSE, totalLen);
+        resp[6] = channelId;
+        resp[7] = status;
+        hpaiBuf.copy(resp, 8);
+        crdBuf.copy(resp, 8 + hpaiBuf.length);
+        this.sendToContext(ctx, resp, clientControlHPAI);
         return;
       }
     } else {
       status = KNXnetIPErrorCodes.E_CONNECTION_TYPE;
     }
 
-    const responseHeader = new KNXnetIPHeader(KNXnetIPServiceType.CONNECT_RESPONSE, 8);
-    ctx.sendToEndpoint(Buffer.concat([responseHeader.toBuffer(), Buffer.from([0, status])]), clientControlHPAI);
+    const errResp = Buffer.alloc(8);
+    KNXnetIPHeader.writeTo(errResp, 0, KNXnetIPServiceType.CONNECT_RESPONSE, 8);
+    errResp[6] = 0x00;
+    errResp[7] = status;
+    this.sendToContext(ctx, errResp, clientControlHPAI);
   }
 
   private resetHeartbeat(channelId: number) {
@@ -1902,9 +2008,11 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       this.resetHeartbeat(channelId);
     }
 
-    const body = Buffer.from([channelId, status]);
-    const responseHeader = new KNXnetIPHeader(KNXnetIPServiceType.CONNECTIONSTATE_RESPONSE, 6 + body.length);
-    ctx.sendToEndpoint(Buffer.concat([responseHeader.toBuffer(), body]), clientControlHPAI);
+    const resp = Buffer.alloc(8);
+    KNXnetIPHeader.writeTo(resp, 0, KNXnetIPServiceType.CONNECTIONSTATE_RESPONSE, 8);
+    resp[6] = channelId;
+    resp[7] = status;
+    this.sendToContext(ctx, resp, clientControlHPAI);
   }
 
   private handleDisconnectRequest(msg: Buffer, ctx: RequestContext) {
@@ -1921,19 +2029,17 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       this.closeConnection(channelId, false);
     }
 
-    const body = Buffer.from([channelId, status]);
-    const responseHeader = new KNXnetIPHeader(
-      KNXnetIPServiceType.DISCONNECT_RESPONSE,
-      KNXnetIPHeader.HEADER_SIZE_10 + body.length,
-    );
-    ctx.sendToEndpoint(Buffer.concat([responseHeader.toBuffer(), body]), clientControlHPAI);
+    const resp = Buffer.alloc(8);
+    KNXnetIPHeader.writeTo(resp, 0, KNXnetIPServiceType.DISCONNECT_RESPONSE, 8);
+    resp[6] = channelId;
+    resp[7] = status;
+    this.sendToContext(ctx, resp, clientControlHPAI);
   }
 
   private handleTunnelingRequest(msg: Buffer, ctx: RequestContext) {
     const headerLen = msg.readUInt8(6);
     const channelId = msg.readUInt8(7);
     const seq = msg.readUInt8(8);
-    const cemiBuffer = Buffer.from(msg.subarray(6 + headerLen));
 
     const conn = this._tunnelConnections.get(channelId);
     if (!conn || !this.isChannelOwnedByContext(conn, ctx)) {
@@ -1974,11 +2080,15 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       this.sendTunnelACK(channelId, seq, status, ctx.rinfo);
     }
 
-    const msgCode = cemiBuffer[0];
-    const addInfoLen = cemiBuffer[1];
+    const cemiView = msg.subarray(6 + headerLen);
+    if (cemiView.length < 2) return;
+
+    const msgCode = cemiView[0];
+    const addInfoLen = cemiView[1];
 
     if (conn.knxLayer === KNXLayer.BUSMONITOR_LAYER && (msgCode === 0x11 || msgCode === 0x10)) return;
 
+    const cemiBuffer = Buffer.from(cemiView);
     if (msgCode === 0x11) {
       const srcIAOffset = 2 + addInfoLen + 2;
       if (cemiBuffer.readUInt16BE(srcIAOffset) === 0) {
@@ -1986,36 +2096,44 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
       }
     }
 
-    this.emit("indication", CEMI.fromBuffer(cemiBuffer));
+    const needIndication = this.listenerCount("indication") > 0;
+    const needSend = this.listenerCount("send") > 0;
+    const needDestEvent = !this.isEventsDelegated;
 
-    let routingCemiBuffer = cemiBuffer;
-    if (msgCode === 0x11) {
-      routingCemiBuffer = Buffer.from(cemiBuffer);
-      routingCemiBuffer[0] = 0x29;
-    } else if (msgCode === 0x10) {
-      routingCemiBuffer = Buffer.from(cemiBuffer);
-      routingCemiBuffer[0] = 0x2d;
+    let parsedCemi: CEMIInstance | undefined = undefined;
+    if (needIndication || needSend || needDestEvent) {
+      parsedCemi = CEMI.fromBuffer(cemiBuffer);
+      if (needIndication) {
+        this.emit("indication", parsedCemi);
+      }
     }
-    this.sendRaw(routingCemiBuffer);
 
     if (msgCode === 0x11 || msgCode === 0x10) {
-      const conCemiBuffer = Buffer.from(cemiBuffer);
-      conCemiBuffer[0] = msgCode + 0x1d; // 0x11 -> 0x2E, 0x10 -> 0x2F
-      conCemiBuffer[2 + addInfoLen] &= 0xfe;
-      conn.enqueue(conCemiBuffer, KNXnetIPServiceType.TUNNELLING_REQUEST);
+      cemiBuffer[0] = msgCode === 0x11 ? 0x29 : 0x2d;
+      void this.sendRawInternal(cemiBuffer, parsedCemi, true);
+
+      cemiBuffer[0] = msgCode + 0x1d; // 0x11 -> 0x2E, 0x10 -> 0x2F
+      cemiBuffer[2 + addInfoLen] &= 0xfe;
+      conn.enqueue(cemiBuffer, KNXnetIPServiceType.TUNNELLING_REQUEST);
+    } else {
+      void this.sendRawInternal(cemiBuffer, parsedCemi, true);
     }
   }
 
   private sendTunnelACK(channelId: number, seq: number, status: number, rinfo?: dgram.RemoteInfo) {
-    const body = Buffer.from([0x04, channelId, seq, status]);
-    const header = new KNXnetIPHeader(KNXnetIPServiceType.TUNNELLING_ACK, KNXnetIPHeader.HEADER_SIZE_10 + body.length);
     const conn = this._tunnelConnections.get(channelId);
     if (conn?.isTcp) return;
     if (this.socket) {
       const port = conn ? conn.dataHPAI.port : rinfo ? rinfo.port : 0;
       const addr = conn ? conn.dataHPAI.ipAddress : rinfo ? rinfo.address : "";
       if (port > 0 && addr !== "") {
-        (this.socket as dgram.Socket).send(Buffer.concat([header.toBuffer(), body]), port, addr);
+        const packet = Buffer.alloc(10);
+        KNXnetIPHeader.writeTo(packet, 0, KNXnetIPServiceType.TUNNELLING_ACK, 10);
+        packet[6] = 0x04;
+        packet[7] = channelId;
+        packet[8] = seq;
+        packet[9] = status;
+        (this.socket as dgram.Socket).send(packet, port, addr);
       }
     }
   }
@@ -2267,18 +2385,15 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
   }
 
   private sendDeviceConfigACK(channelId: number, seq: number, status: number) {
-    const body = Buffer.from([0x04, channelId, seq, status]);
-    const header = new KNXnetIPHeader(
-      KNXnetIPServiceType.DEVICE_CONFIGURATION_ACK,
-      KNXnetIPHeader.HEADER_SIZE_10 + body.length,
-    );
     const conn = this._tunnelConnections.get(channelId);
     if (conn && !conn.isTcp && this.socket) {
-      (this.socket as dgram.Socket).send(
-        Buffer.concat([header.toBuffer(), body]),
-        conn.dataHPAI.port,
-        conn.dataHPAI.ipAddress,
-      );
+      const packet = Buffer.alloc(10);
+      KNXnetIPHeader.writeTo(packet, 0, KNXnetIPServiceType.DEVICE_CONFIGURATION_ACK, 10);
+      packet[6] = 0x04;
+      packet[7] = channelId;
+      packet[8] = seq;
+      packet[9] = status;
+      (this.socket as dgram.Socket).send(packet, conn.dataHPAI.port, conn.dataHPAI.ipAddress);
     }
   }
 
@@ -2322,17 +2437,16 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     inSecureSession: boolean = false,
   ): DIB[] {
     const routingOptions = this.options;
-    const netInfo = getNetworkInfo();
+    const netInfo = this.cachedDefaultNetInfo ?? getNetworkInfo();
     const effectiveLocalIp = requestLocalIp || netInfo.address;
     let effectiveNetmask = netInfo.netmask;
 
     if (requestLocalIp && requestLocalIp !== netInfo.address) {
-      const interfaces = os.networkInterfaces();
-      for (const name of Object.keys(interfaces)) {
-        for (const net of interfaces[name]!) {
-          if (net.address === requestLocalIp) {
-            effectiveNetmask = net.netmask;
-          }
+      const interfaces = this.getCachedInterfaces();
+      for (let i = 0; i < interfaces.length; i++) {
+        if (interfaces[i].address === requestLocalIp) {
+          effectiveNetmask = interfaces[i].netmask;
+          break;
         }
       }
     }
@@ -2340,7 +2454,7 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
     const devInfo = new DeviceInformationDIB(
       KNXMedium.KNXIP,
       0,
-      KNXHelper.GetAddress(routingOptions.individualAddress as string, ".").readUint16BE(),
+      this.serverIAInt,
       0,
       routingOptions.serialNumber!,
       this.options.ip!,
@@ -2442,29 +2556,22 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
   private handleRoutingBusy(busy: RoutingBusy) {
     const now = Date.now();
+    if (this.busyCounter > 0 && this.lastBusyTime > 0) {
+      const elapsed = now - this.lastBusyTime;
+      const holdMs = this.busyCounter * 100;
+      if (elapsed > holdMs) {
+        const decayed = Math.floor((elapsed - holdMs) / 5);
+        this.busyCounter = Math.max(0, this.busyCounter - decayed);
+      }
+    }
     if (now - this.lastBusyTime > 10) {
       this.busyCounter++;
-      this.resetDecrementTimer();
     }
     this.lastBusyTime = now;
     if (busy.routingBusyControl === 0x0000) {
       this.pauseSending(busy.waitTime + Math.floor(Math.random() * this.busyCounter * 50));
     }
     this.emit("routing_busy", busy);
-  }
-
-  private resetDecrementTimer() {
-    if (this.decrementTimer) clearTimeout(this.decrementTimer);
-    if (this.decrementInterval) clearInterval(this.decrementInterval);
-    this.decrementTimer = setTimeout(() => {
-      this.decrementInterval = setInterval(() => {
-        if (this.busyCounter > 0) this.busyCounter--;
-        else {
-          if (this.decrementInterval) clearInterval(this.decrementInterval);
-          this.decrementInterval = null;
-        }
-      }, 5);
-    }, this.busyCounter * 100);
   }
 
   private pauseSending(waitTime: number) {
@@ -2498,22 +2605,33 @@ export class KNXnetIPServer extends KNXService<KNXnetIPServerOptions> {
 
     const cf1 = cemiBuffer[baseOffset];
     const cf2 = cemiBuffer[baseOffset + 1];
-    const src = cemiBuffer.subarray(baseOffset + 2, baseOffset + 4);
-    const dst = cemiBuffer.subarray(baseOffset + 4, baseOffset + 6);
     const dataLen = cemiBuffer[baseOffset + 6];
+    const tpduStart = baseOffset + 7;
     const tpduEnd = Math.min(cemiBuffer.length, baseOffset + 8 + dataLen);
-    const tpdu = cemiBuffer.subarray(baseOffset + 7, tpduEnd);
+    const tpduLen = tpduEnd - tpduStart;
 
     // 03_02_02 §2.2.4 (Standard FT=1, dataLen <= 15) vs §2.2.5 (Extended FT=0)
     const isStandardFrame = (cf1 & 0x80) !== 0 && dataLen <= 15;
-    const lpduWithoutFcs = isStandardFrame
-      ? Buffer.concat([Buffer.from([cf1]), src, dst, Buffer.from([(cf2 & 0xf0) | (dataLen & 0x0f)]), tpdu])
-      : Buffer.concat([Buffer.from([cf1 & 0x7f, cf2]), src, dst, Buffer.from([dataLen]), tpdu]);
+    const lpduLen = (isStandardFrame ? 6 : 7) + tpduLen;
+    const lpdu = Buffer.alloc(lpduLen + 1);
+
+    if (isStandardFrame) {
+      lpdu[0] = cf1;
+      cemiBuffer.copy(lpdu, 1, baseOffset + 2, baseOffset + 6);
+      lpdu[5] = (cf2 & 0xf0) | (dataLen & 0x0f);
+      cemiBuffer.copy(lpdu, 6, tpduStart, tpduEnd);
+    } else {
+      lpdu[0] = cf1 & 0x7f;
+      lpdu[1] = cf2;
+      cemiBuffer.copy(lpdu, 2, baseOffset + 2, baseOffset + 6);
+      lpdu[6] = dataLen;
+      cemiBuffer.copy(lpdu, 7, tpduStart, tpduEnd);
+    }
 
     let xor = 0;
-    for (let i = 0; i < lpduWithoutFcs.length; i++) xor ^= lpduWithoutFcs[i];
-    const fcs = Buffer.from([~xor & 0xff]);
+    for (let i = 0; i < lpduLen; i++) xor ^= lpdu[i];
+    lpdu[lpduLen] = ~xor & 0xff;
 
-    return new CEMI.DataLinkLayerCEMI["L_Busmon.ind"](null, Buffer.concat([lpduWithoutFcs, fcs])).toBuffer();
+    return new CEMI.DataLinkLayerCEMI["L_Busmon.ind"](null, lpdu).toBuffer();
   }
 }

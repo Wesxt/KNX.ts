@@ -1,7 +1,8 @@
 import { ServiceMessage } from "../../../@types/interfaces/ServiceMessage";
-import { KNXHelper } from "../../../utils/KNXHelper";
 import { TPCI, TPCIType } from "../interfaces/TPCI";
 import { APDU } from "./APDU";
+
+const EMPTY_BUFFER = Buffer.alloc(0);
 
 export class TPDU implements ServiceMessage {
   tpci: TPCI;
@@ -11,7 +12,7 @@ export class TPDU implements ServiceMessage {
   constructor(
     tpci: TPCI = new TPCI(TPCIType.T_DATA_GROUP_PDU),
     apdu: APDU = new APDU(),
-    data: Buffer = Buffer.alloc(0),
+    data: Buffer = EMPTY_BUFFER,
   ) {
     this.tpci = tpci;
     this.apdu = apdu;
@@ -19,10 +20,10 @@ export class TPDU implements ServiceMessage {
   }
 
   /**
-   * Get length all TPDU
+   * Get length all TPDU in O(1) without allocating a Buffer
    */
   get length(): number {
-    return this.toBuffer().length;
+    return this.tpci.dataControlFlag ? 1 : 1 + this.apdu.length;
   }
 
   get TSDU() {
@@ -30,20 +31,53 @@ export class TPDU implements ServiceMessage {
   }
 
   /**
+   * Escribe el TPDU directamente en `target` comenzando en `offset` y devuelve los bytes escritos.
+   */
+  writeTo(target: Buffer, offset: number): number {
+    if (this.tpci.dataControlFlag) {
+      target[offset] = this.tpci.getValue();
+      return 1;
+    }
+    const apduLen = this.apdu.length;
+    const apciVal = this.apdu.apci.value;
+    this.tpci.first2bitsOfAPCI = (apciVal >> 8) & 0x03;
+    target[offset] = this.tpci.getValue();
+    if (apduLen > 0) {
+      const low = apciVal & 0xff;
+      if (this.data.length > 0) {
+        if (this.apdu.isShort) {
+          target[offset + 1] = (low & 0xc0) | (this.data[0] & 0x3f);
+          if (apduLen > 1) {
+            target.fill(0, offset + 2, offset + 1 + apduLen);
+          }
+        } else {
+          target[offset + 1] = low;
+          const maxCopy = apduLen - 1;
+          const copied = maxCopy > 0 ? this.data.copy(target, offset + 2, 0, Math.min(this.data.length, maxCopy)) : 0;
+          if (copied < maxCopy) {
+            target.fill(0, offset + 2 + copied, offset + 1 + apduLen);
+          }
+        }
+      } else {
+        target[offset + 1] = low;
+        if (apduLen > 1) {
+          target.fill(0, offset + 2, offset + 1 + apduLen);
+        }
+      }
+    }
+    return 1 + apduLen;
+  }
+
+  /**
    * Devuelve un buffer con TPCI/APCI + data
    */
   toBuffer(): Buffer {
     if (this.tpci.dataControlFlag) {
-      const buffer = Buffer.alloc(1);
-      buffer.writeUint8(this.tpci.getValue(), 0);
-      return buffer;
+      return Buffer.from([this.tpci.getValue()]);
     }
-    const buffer = Buffer.alloc(1 + this.apdu.length);
-    const packNumber = this.apdu.apci.packNumber();
-    this.tpci.first2bitsOfAPCI = packNumber[0];
-    buffer.writeUInt8(packNumber[1], 1);
-    buffer.writeUint8(this.tpci.getValue(), 0);
-    KNXHelper.WriteData(buffer, this.data, 1, this.apdu.isShort);
+    const len = 1 + this.apdu.length;
+    const buffer = Buffer.alloc(len);
+    this.writeTo(buffer, 0);
     return buffer;
   }
 
@@ -63,20 +97,7 @@ export class TPDU implements ServiceMessage {
   static fromBuffer(buffer: Buffer): TPDU {
     if (buffer.length < 1) throw new Error("Buffer too short for TPDU");
 
-    // 1. Extraer TPCI (Transport Protocol Control Information)
-    // El TPCI ocupa los primeros 6 bits del primer octeto.
-    // Máscara: 1111 1100 (0xFC)
-    // ** Se evita usar la mascara 0xfc para que el tpci tenga los dos bits más
-    // ** significativos del APCI
-    const tpciByte = buffer.readUInt8(0);
-    const tpciValue = tpciByte;
-    const tpci = new TPCI(tpciValue);
-
-    // 2. Extraer APDU (Application Protocol Data Unit)
-    // IMPORTANTE: Pasamos TODO el buffer, porque el APDU necesita los
-    // últimos 2 bits del primer byte (que son parte del APCI).
     const apdu = APDU.fromBuffer(buffer);
-
-    return new TPDU(tpci, apdu, apdu.data);
+    return new TPDU(apdu.tpci, apdu, apdu.data);
   }
 }
